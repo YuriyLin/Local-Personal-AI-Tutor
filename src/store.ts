@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { readRuntime } from './runtime.js';
+import { CLI_REASONING_LEVELS, DEFAULT_OLLAMA_MODEL, normalizeMineruUrl } from './config.js';
+export { CLI_REASONING_LEVELS } from './config.js';
 
 export interface Block {
   text: string;
@@ -94,12 +96,6 @@ export const MODEL_PROVIDERS = [
 
 export type ModelProvider = (typeof MODEL_PROVIDERS)[number];
 
-export const CLI_REASONING_LEVELS = {
-  'antigravity-cli': ['low', 'medium', 'high', 'xhigh', 'max'],
-  'claude-code': ['low', 'medium', 'high', 'xhigh', 'max'],
-  'codex-cli': ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
-} as const;
-
 export type CliProvider = keyof typeof CLI_REASONING_LEVELS;
 
 export interface CliOptions {
@@ -128,18 +124,21 @@ export interface Preferences {
   language: 'zh-Hant' | 'en';
   cli_options?: Partial<Record<CliProvider, CliOptions>>;
   runtime?: import('./runtime.js').RuntimeSettings;
+  mineru_url?: string;
 }
 
 export interface FolderRecord {
   id: string;
   name: string;
   parent_id: string | null;
+  official?: boolean;
 }
 
 export interface DocumentInfoRecord {
   document_id: string;
   summary: string | null;
   folder_id: string | null;
+  official_override?: boolean;
 }
 
 export interface PersonalNoteRecord {
@@ -151,7 +150,8 @@ export interface PersonalNoteRecord {
   manually_edited?: boolean;
 }
 
-export type WeekType = 'lecture' | 'holiday' | 'exam' | 'activity';
+export const WEEK_TYPES = ['lecture', 'holiday', 'exam', 'activity'] as const;
+export type WeekType = (typeof WEEK_TYPES)[number];
 
 export interface CourseWeekPlan {
   week_number: number;
@@ -194,6 +194,8 @@ export interface CourseSchedule {
   manual_override?: boolean;
 }
 
+export type WorkspaceType = 'course' | 'project';
+
 export interface CoursePlanRecord {
   id: string;
   root_folder_id: string | null;
@@ -201,6 +203,7 @@ export interface CoursePlanRecord {
   summary: string;
   source_name: string;
   parser_engine?: 'mineru' | 'pdfjs' | 'text';
+  workspace_type?: WorkspaceType;
   overview_note_id: string | null;
   overview_document_id: string | null;
   weeks: CourseWeekPlan[];
@@ -209,11 +212,44 @@ export interface CoursePlanRecord {
   updated_at: string;
 }
 
+export function inferWorkspaceType(plan: Partial<CoursePlanRecord> & { kind?: unknown } | undefined | null): WorkspaceType {
+  if (!plan) return 'course';
+  if (plan.workspace_type === 'project' || plan.workspace_type === 'course') return plan.workspace_type;
+  if (plan.kind === 'project' || plan.kind === 'course') return plan.kind;
+  const weeks = Array.isArray(plan.weeks) ? plan.weeks : [];
+  if (weeks.length === 0) return 'project';
+  if (/競賽|專案|專題|\bproject\b|\bcup\b/i.test(String(plan.course_title || ''))) return 'project';
+  return 'course';
+}
+
+export function isFolderOfficial(folderId: string | null | undefined): boolean {
+  let cur = folderId || null;
+  const visited = new Set<string>();
+  while (cur && !visited.has(cur)) {
+    visited.add(cur);
+    const folder = store.folders.get(cur);
+    if (!folder) return false;
+    if (typeof folder.official === 'boolean') return folder.official;
+    cur = folder.parent_id;
+  }
+  return false;
+}
+
+export function isDocumentOfficial(
+  doc: Pick<DocumentRecord, 'kind' | 'official'> | null | undefined,
+  info?: Pick<DocumentInfoRecord, 'folder_id' | 'official_override'> | null,
+): boolean {
+  if (!doc || (doc.kind !== 'pdf' && doc.kind !== 'text')) return false;
+  if (typeof info?.official_override === 'boolean') return info.official_override;
+  return Boolean(doc.official || isFolderOfficial(info?.folder_id ?? null));
+}
+
 export interface CalendarSettings {
   semester_start_date: string | null;
 }
 
 export type CalendarEventCategory = 'todo' | 'deadline' | 'exam' | 'reminder';
+export type CalendarEventSource = 'manual' | 'smart_schedule' | 'quiz_review';
 
 export interface CalendarEventRecord {
   id: string;
@@ -224,6 +260,8 @@ export interface CalendarEventRecord {
   course_id: string | null;
   notes: string;
   completed: boolean;
+  source?: CalendarEventSource;
+  batch_id?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -249,7 +287,7 @@ export const store = {
   settings: {
     mode: 'hint',
     provider: 'ollama',
-    model: 'qwen3.5:0.8b',
+    model: DEFAULT_OLLAMA_MODEL,
     retriever: 'tfidf',
     language: 'zh-Hant',
   } as Preferences,
@@ -584,6 +622,7 @@ export function loadStore(): boolean {
             id: f.id,
             name: f.name,
             parent_id: typeof f.parent_id === 'string' ? f.parent_id : null,
+            ...(typeof f.official === 'boolean' ? { official: f.official } : {}),
           });
         }
       }
@@ -648,6 +687,7 @@ export function loadStore(): boolean {
             document_id: info.document_id,
             summary: typeof info.summary === 'string' ? info.summary : null,
             folder_id: typeof info.folder_id === 'string' ? info.folder_id : null,
+            ...(typeof info.official_override === 'boolean' ? { official_override: info.official_override } : {}),
           });
         }
       }
@@ -700,6 +740,7 @@ export function loadStore(): boolean {
         const options = readCliOptions(candidate, s.cli_options?.[candidate]);
         if (options) cliOptions[candidate] = options;
       }
+      const normalizedMineru = normalizeMineruUrl(s.mineru_url);
       store.settings = {
         mode: s.mode === 'concept' || s.mode === 'debug' || s.mode === 'ask' ? s.mode : 'hint',
         provider,
@@ -708,13 +749,14 @@ export function loadStore(): boolean {
         language: s.language === 'en' ? 'en' : 'zh-Hant',
         cli_options: cliOptions,
         runtime: readRuntime(s.runtime) || undefined,
+        ...(normalizedMineru ? { mineru_url: normalizedMineru } : {}),
       };
     }
 
     store.coursePlans.clear();
     const isIsoDate = (v: unknown): v is string =>
       typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v);
-    const normalizeLoadedSchedule = (raw: unknown, index: number): CourseSchedule => {
+    const normalizeLoadedSchedule = (raw: unknown, index: number, wsType: WorkspaceType, wasUntyped = false): CourseSchedule => {
       const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
       const color: CourseColorId =
         typeof obj.color === 'string' && (COURSE_COLOR_IDS as readonly string[]).includes(obj.color)
@@ -723,20 +765,26 @@ export function loadStore(): boolean {
       const rawDays = Array.isArray(obj.weekdays)
         ? [...new Set(obj.weekdays.filter((d): d is number => typeof d === 'number' && Number.isInteger(d) && d >= 0 && d <= 6))].sort((a, b) => a - b)
         : [];
-      const weekdays = rawDays.length ? rawDays : [1];
+      const manualOverride = Boolean(obj.manual_override);
+      const isLegacyForcedMonday = wasUntyped && wsType === 'project' && !manualOverride && rawDays.length === 1 && rawDays[0] === 1;
+      const weekdays = rawDays.length && !isLegacyForcedMonday ? rawDays : (wsType === 'project' ? [] : [1]);
       const startOverride = isIsoDate(obj.start_date_override) ? obj.start_date_override : null;
       const location = typeof obj.location === 'string' ? obj.location.trim().slice(0, 120) : '';
-      const manualOverride = Boolean(obj.manual_override);
       return { color, weekdays, start_date_override: startOverride, location, manual_override: manualOverride };
     };
 
     if (Array.isArray(data.coursePlans)) {
       let idx = 0;
       for (const plan of data.coursePlans) {
-        if (plan?.id && Array.isArray(plan.weeks)) {
+        if (plan?.id && (Array.isArray(plan.weeks) || plan.workspace_type === 'project')) {
+          const wasUntyped = plan.workspace_type === undefined && (plan as { kind?: unknown }).kind === undefined;
+          const wsType = inferWorkspaceType(plan);
           store.coursePlans.set(plan.id, {
             ...plan,
-            schedule: normalizeLoadedSchedule(plan.schedule, idx++),
+            weeks: Array.isArray(plan.weeks) ? plan.weeks : [],
+            workspace_type: wsType,
+            exams: Array.isArray(plan.exams) ? plan.exams : [],
+            schedule: normalizeLoadedSchedule(plan.schedule, idx++, wsType, wasUntyped),
           });
         }
       }
@@ -751,11 +799,15 @@ export function loadStore(): boolean {
       if (!store.folders.has(root)) {
         store.folders.set(root, { id: root, name: legacy.course_title, parent_id: null });
       }
+      const wasUntyped = legacy.workspace_type === undefined && (legacy as { kind?: unknown }).kind === undefined;
+      const wsType = inferWorkspaceType(legacy);
       store.coursePlans.set('legacy-course', {
         ...legacy,
         id: 'legacy-course',
         root_folder_id: root,
-        schedule: normalizeLoadedSchedule(legacy.schedule, 0),
+        workspace_type: wsType,
+        exams: Array.isArray(legacy.exams) ? legacy.exams : [],
+        schedule: normalizeLoadedSchedule(legacy.schedule, 0, wsType, wasUntyped),
       });
     }
 
@@ -768,6 +820,7 @@ export function loadStore(): boolean {
     store.calendarEvents.clear();
     if (Array.isArray(data.calendarEvents)) {
       const validCategories = new Set<CalendarEventCategory>(['todo', 'deadline', 'exam', 'reminder']);
+      const validSources = new Set<CalendarEventSource>(['manual', 'smart_schedule', 'quiz_review']);
       for (const evt of data.calendarEvents) {
         if (!evt || typeof evt.id !== 'string' || typeof evt.title !== 'string' || !isIsoDate(evt.date)) continue;
         const category: CalendarEventCategory = validCategories.has(evt.category as CalendarEventCategory)
@@ -775,6 +828,9 @@ export function loadStore(): boolean {
           : 'todo';
         const time = typeof evt.time === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(evt.time) ? evt.time : '';
         const courseId = typeof evt.course_id === 'string' && store.coursePlans.has(evt.course_id) ? evt.course_id : null;
+        const source: CalendarEventSource = validSources.has(evt.source as CalendarEventSource)
+          ? (evt.source as CalendarEventSource)
+          : 'manual';
         store.calendarEvents.set(evt.id, {
           id: evt.id,
           title: evt.title.trim().slice(0, 120),
@@ -784,6 +840,8 @@ export function loadStore(): boolean {
           course_id: courseId,
           notes: typeof evt.notes === 'string' ? evt.notes.trim().slice(0, 500) : '',
           completed: Boolean(evt.completed),
+          ...(source !== 'manual' ? { source } : {}),
+          ...(typeof evt.batch_id === 'string' && evt.batch_id ? { batch_id: evt.batch_id } : {}),
           created_at: typeof evt.created_at === 'string' ? evt.created_at : new Date().toISOString(),
           updated_at: typeof evt.updated_at === 'string' ? evt.updated_at : new Date().toISOString(),
         });

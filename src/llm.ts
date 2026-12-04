@@ -3,10 +3,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { GoogleGenAI } from '@google/genai';
+import { DEFAULT_OLLAMA_MODEL, ollamaUrl } from './config.js';
 import { modelCapabilities } from './runtime.js';
 import { CLI_REASONING_LEVELS, CliOptions, CliProvider, EngineGroup, ModelProvider, isCliProvider, store } from './store.js';
 
-export const OLLAMA_URL = (process.env.OLLAMA_URL || 'http://127.0.0.1:11434').replace(/\/+$/, '');
+export const OLLAMA_URL = ollamaUrl();
 export const LMSTUDIO_URL = (process.env.LMSTUDIO_URL || 'http://127.0.0.1:1234').replace(/\/+$/, '');
 
 export interface ChatMessage {
@@ -24,6 +25,8 @@ export interface ChatCompletionOptions {
   contextTokens?: number;
   canDisableThinking?: boolean | null;
   temperature?: number;
+  /** Ollama only; used to break repetition loops. */
+  repeatPenalty?: number;
   timeoutMs?: number;
   cloudKey?: string;
   cliOptions?: CliOptions;
@@ -87,8 +90,8 @@ export const ENGINE_CATALOG: readonly EngineDescriptor[] = [
     name_zh: 'Ollama',
     description: 'Run open-source models locally with full privacy',
     description_zh: '本機執行開源模型，資料完全留在電腦',
-    default_model: 'qwen3.5:0.8b',
-    recommended_models: ['qwen3.5:0.8b', 'qwen3:4b', 'gemma3:4b', 'llama3.2:3b'],
+    default_model: DEFAULT_OLLAMA_MODEL,
+    recommended_models: [DEFAULT_OLLAMA_MODEL, 'qwen3:4b', 'gemma3:4b', 'llama3.2:3b'],
     env_var: null,
     endpoint_hint: OLLAMA_URL,
     allow_custom_model: true,
@@ -673,6 +676,7 @@ async function runOllamaChat(
       num_ctx: opts.contextTokens ?? 8192,
       num_predict: opts.maxTokens ?? 1600,
       temperature: opts.temperature ?? 0.25,
+      ...(opts.repeatPenalty ? { repeat_penalty: opts.repeatPenalty } : {}),
     },
   };
   if (opts.jsonSchema) {
@@ -1173,7 +1177,7 @@ async function runLocalCli(provider: CliProvider, model: string, opts: ChatCompl
 export async function runChatCompletion(opts: ChatCompletionOptions): Promise<ChatCompletionResult> {
   const provider: ModelProvider = opts.provider || store.settings.provider || 'ollama';
   const desc = getEngineDescriptor(provider);
-  const model = opts.model || store.settings.model || desc.default_model;
+  const model = opts.model || (provider === store.settings.provider ? store.settings.model : '') || desc.default_model;
 
   switch (provider) {
     case 'ollama':
@@ -1222,7 +1226,7 @@ export async function testEngineConnection(provider: ModelProvider, model: strin
     provider,
     model,
     messages: [
-      { role: 'system', content: 'Reply with a single word: OK' },
+      { role: 'system', content: 'Reply with exactly OK and nothing else.' },
       { role: 'user', content: 'ping' },
     ],
     maxTokens: 128,

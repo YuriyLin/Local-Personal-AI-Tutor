@@ -61,6 +61,8 @@ test('projectWeekDates maps shared/custom anchors across weekdays, Sunday, and c
   assert.equal(parseExplicitDate('2026/11/9'), '2026-11-09');
   assert.equal(parseExplicitDate('Nov. 12, 2026'), '2026-11-12');
   assert.equal(parseExplicitDate('10月15日', 2026), '2026-10-15');
+  assert.equal(parseExplicitDate('2028年2月29日', 2026), '2028-02-29');
+  assert.equal(parseExplicitDate('2027年2月29日', 2028), null);
 });
 
 test('detectScheduleFromSyllabusText extracts meeting weekdays and Week 1 start date', () => {
@@ -87,6 +89,51 @@ Week 2 (2026/09/15): Regularization
   const derivedResult = detectScheduleFromSyllabusText('Week 1: 2026-09-11 Introduction');
   assert.deepEqual(derivedResult.detected_weekdays, [5]);
   assert.equal(derivedResult.detected_start_date, '2026-09-11');
+});
+
+test('oversized course submissions are rejected before changing existing data', async () => {
+  const fileSnap = snapshotStoreFile();
+  try {
+    const units = Array.from({ length: 61 }, (_, i) => ({ week_number: i + 1, title: `Unit ${i + 1}`, week_type: 'lecture' }));
+    const folderCount = store.folders.size;
+    await assert.rejects(createManualCourse({ course_title: 'Too long', weeks: units.slice(0, 49) }), /48/);
+    assert.equal(store.folders.size, folderCount);
+    const milestones = Array.from({ length: 41 }, (_, i) => ({ title: `Event ${i + 1}` }));
+    await assert.rejects(createManualCourse({ course_title: 'Too many events', exams: milestones }), /40/);
+    assert.equal(store.folders.size, folderCount);
+
+    const { plan } = await createManualCourse({ course_title: 'Preserve', weeks: units.slice(0, 1) });
+    const rootId = plan.root_folder_id!;
+    const weekFolderId = plan.weeks[0].folder_id!;
+    await assert.rejects(updateFullCourse(plan.id, { course_title: 'Renamed', weeks: units }), /60/);
+    await assert.rejects(updateFullCourse(plan.id, { course_title: 'Renamed', exams: milestones }), /40/);
+    assert.equal(store.coursePlans.get(plan.id)?.course_title, 'Preserve');
+    assert.equal(store.folders.get(rootId)?.name, 'Preserve');
+    assert.equal(store.coursePlans.get(plan.id)?.weeks[0].folder_id, weekFolderId);
+    assert.ok(store.folders.has(weekFolderId));
+  } finally {
+    restoreStoreFile(fileSnap);
+  }
+});
+
+test('editing a previously imported long course preserves its units', async () => {
+  const fileSnap = snapshotStoreFile();
+  try {
+    const { plan } = await createManualCourse({ course_title: 'Long course', weeks: [{ title: 'Unit 1', week_type: 'holiday' }] });
+    const first = plan.weeks[0];
+    plan.weeks = Array.from({ length: 61 }, (_, i) => ({ ...first, week_number: i + 1, label: `Week ${i + 1}`, title: `Unit ${i + 1}` }));
+    plan.exams = Array.from({ length: 41 }, (_, i) => ({ title: `Event ${i + 1}`, date: '', week: 61, notes: '' }));
+    const result = await updateFullCourse(plan.id, { course_title: 'Updated', weeks: plan.weeks, exams: plan.exams });
+    assert.equal(result.plan.weeks.length, 61);
+    assert.equal(result.plan.weeks[60].title, 'Unit 61');
+    assert.equal(result.plan.exams.length, 41);
+    assert.equal(result.plan.exams[40].week, 61);
+    await assert.rejects(updateFullCourse(plan.id, { weeks: [...result.plan.weeks, { title: 'Unit 62' }] }), /61/);
+    await assert.rejects(updateFullCourse(plan.id, { exams: [...result.plan.exams, { title: 'Event 42' }] }), /41/);
+    assert.equal(store.coursePlans.get(plan.id)?.weeks.length, 61);
+  } finally {
+    restoreStoreFile(fileSnap);
+  }
 });
 
 test('updateFullCourse syncs renamed week folders and evacuates files from deleted weeks to course root', async () => {

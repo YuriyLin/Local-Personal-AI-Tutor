@@ -15,10 +15,14 @@ const state = {
   modelCanChat: null,
   engines: [],
   draftProvider: "ollama",
-  draftGroup: "local"
+  draftGroup: "local",
+  mineruUrl: "",
+  defaultMineruUrl: "http://127.0.0.1:8000",
+  effectiveMineruUrl: "http://127.0.0.1:8000"
 };
 const labels = {pdf:"原始 PDF",note:"課程筆記",personal:"個人筆記",text:"文字教材"};
 const modes = {hint:"先給提示",concept:"解釋概念",debug:"協助除錯",ask:"直接提問"};
+const stages = {task:"任務理解",data:"資料處理",modeling:"模型建立",submission:"結果提交",review:"檢討改進"};
 const json = data => ({headers:{"Content-Type":"application/json"},body:JSON.stringify(data)});
 
 const technicalErrorPattern = /unexpected token|not valid json|<!doctype|<html|syntaxerror|typeerror|referenceerror|failed to fetch|networkerror|load failed|econnrefused|enotfound|etimedout|aborterror|cannot read propert|undefined is not|json\.parse|fetch failed/i;
@@ -27,6 +31,10 @@ function friendlyError(error, fallback = "操作暫時無法完成，請稍後�
   const raw = typeof error === "string" ? error : (error?.message || "");
   const clean = raw.trim();
   if (!clean || technicalErrorPattern.test(clean)) return tr(fallback);
+  const unitLimit = /^更新課程最多可包含 (\d+) 個單元。$/.exec(clean);
+  if (unitLimit && english()) return `A course update can contain at most ${unitLimit[1]} units.`;
+  const milestoneLimit = /^課程最多可包含 (\d+) 個里程碑。$/.exec(clean);
+  if (milestoneLimit && english()) return `A course can contain at most ${milestoneLimit[1]} milestones.`;
   if (typeof uiStrings === "object" && (uiStrings[clean] || Object.values(uiStrings).includes(clean))) {
     return tr(clean);
   }
@@ -44,13 +52,25 @@ async function api(url, options) {
     throw Error(tr("無法連線到伺服器，請確認網路與本機服務是否正常運作。"));
   }
   if (!response.ok) {
+    const httpErr = (msg) => {
+      const err = Object.assign(Error(msg), { status: response.status });
+      if (typeof error.code === "string") err.code = error.code;
+      if (typeof error.mineru_url === "string") err.mineruUrl = error.mineru_url;
+      if (typeof error.fallback === "string") err.fallback = error.fallback;
+      return err;
+    };
     const contentType = response.headers.get("content-type") || "";
     const error = contentType.includes("application/json")
       ? await response.json().catch(() => ({}))
       : {};
     const detail = typeof error.detail === "string" ? error.detail.trim() : "";
+    if (url.startsWith("/api/quiz-history")) {
+      if (response.status === 404 && !detail) throw httpErr(tr("目前後端版本缺少測驗紀錄功能，請重新啟動 BIIBO 後端。"));
+      if (response.status === 410) throw httpErr(tr("這份測驗已失效，請重新出題。"));
+      if (response.status >= 500 && url.endsWith("/submit")) throw httpErr(tr("暫時無法儲存測驗紀錄，請再按一次查看結果。"));
+    }
     if (detail && !technicalErrorPattern.test(detail)) {
-      throw Error(friendlyError(detail));
+      throw httpErr(friendlyError(detail));
     }
     if ([502, 503, 504].includes(response.status)) {
       if (
@@ -61,14 +81,14 @@ async function api(url, options) {
         url.includes("/notes/draft") ||
         url.includes("/quiz")
       ) {
-        throw Error(tr("目前無法連線至所選的模型引擎，請至「助教設定」確認服務狀態或切換其他引擎。"));
+        throw httpErr(tr("目前無法連線至所選的模型引擎，請至「助教設定」確認服務狀態或切換其他引擎。"));
       }
-      throw Error(tr("服務暫時忙碌或無法連線，請稍後再試。"));
+      throw httpErr(tr("服務暫時忙碌或無法連線，請稍後再試。"));
     }
-    if (response.status === 404) throw Error(tr("找不到對應的教材或資料，請重新整理後再試。"));
-    if (response.status === 413) throw Error(tr("檔案大小超過上限，請選擇較小的檔案後再試。"));
-    if (response.status === 400 || response.status === 422) throw Error(tr("輸入內容或檔案格式不正確，請確認後再試。"));
-    throw Error(tr("系統處理時發生暫時性問題，請稍後再試。"));
+    if (response.status === 404) throw httpErr(tr("找不到對應的教材或資料，請重新整理後再試。"));
+    if (response.status === 413) throw httpErr(tr("檔案大小超過上限，請選擇較小的檔案後再試。"));
+    if (response.status === 400 || response.status === 422) throw httpErr(tr("輸入內容或檔案格式不正確，請確認後再試。"));
+    throw httpErr(tr("系統處理時發生暫時性問題，請稍後再試。"));
   }
   return response;
 }
@@ -103,6 +123,75 @@ function button(text, action, className) {
   b.addEventListener("click",() => Promise.resolve().then(action).catch(report));
   return b;
 }
+
+let pendingConfirmCancel = null;
+function biiboConfirm(options) {
+  if (typeof pendingConfirmCancel === "function") {
+    pendingConfirmCancel();
+    pendingConfirmCancel = null;
+  }
+  const opts = typeof options === "string" ? { message: options } : (options || {});
+  const dialog = $("biibo-confirm-dialog");
+  const titleEl = $("biibo-confirm-title");
+  const descEl = $("biibo-confirm-desc");
+  const cancelBtn = $("biibo-confirm-cancel");
+  const okBtn = $("biibo-confirm-ok");
+  if (!dialog || !titleEl || !descEl || !cancelBtn || !okBtn) {
+    return Promise.resolve(false);
+  }
+
+  const title = opts.title || tr("確認操作？");
+  const message = opts.message || "";
+  const cancelLabel = opts.cancelLabel || tr("取消");
+  const confirmLabel = opts.confirmLabel || tr("確定移除");
+  const tone = opts.tone || "danger";
+
+  titleEl.textContent = title;
+  descEl.textContent = message;
+  cancelBtn.textContent = cancelLabel;
+  okBtn.textContent = confirmLabel;
+  okBtn.className = tone === "primary" ? "primary" : "biibo-confirm-danger";
+
+  return new Promise(resolve => {
+    let settled = false;
+    const cleanup = () => {
+      okBtn.removeEventListener("click", onOk);
+      cancelBtn.removeEventListener("click", onCancel);
+      dialog.removeEventListener("cancel", onDialogCancel);
+      dialog.removeEventListener("close", onDialogClose);
+      dialog.removeEventListener("click", onBackdropClick);
+      if (pendingConfirmCancel === forceCancel) pendingConfirmCancel = null;
+    };
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (dialog.open) dialog.close();
+      resolve(Boolean(result));
+    };
+    const forceCancel = () => finish(false);
+    const onOk = () => finish(true);
+    const onCancel = () => finish(false);
+    const onDialogCancel = (event) => {
+      event.preventDefault();
+      finish(false);
+    };
+    const onDialogClose = () => finish(false);
+    const onBackdropClick = (event) => {
+      if (event.target === dialog) finish(false);
+    };
+
+    pendingConfirmCancel = forceCancel;
+    okBtn.addEventListener("click", onOk);
+    cancelBtn.addEventListener("click", onCancel);
+    dialog.addEventListener("cancel", onDialogCancel);
+    dialog.addEventListener("close", onDialogClose);
+    dialog.addEventListener("click", onBackdropClick);
+    dialog.showModal();
+    cancelBtn.focus();
+  });
+}
+window.biiboConfirm = biiboConfirm;
 let errorTimer;
 function report(error, fallback) {
   window.clearTimeout(errorTimer);
@@ -205,6 +294,175 @@ function createMascotVideo(src, poster, altLabel) {
   return video;
 }
 
+const tierBadgeLabels = {
+  1: "Tier 1 · 方向引導",
+  2: "Tier 2 · 方法建議",
+  3: "Tier 3 · 少量程式碼"
+};
+
+let askInFlight = false;
+
+function setAskControlsDisabled(disabled) {
+  if ($("send")) $("send").disabled = disabled;
+  if ($("chats")) $("chats").disabled = disabled;
+  if ($("new-chat")) $("new-chat").disabled = disabled;
+  for (const btn of document.querySelectorAll(".tier-escalate-btn")) {
+    btn.disabled = disabled;
+  }
+}
+
+async function copyPlainText(text) {
+  const value = String(text ?? "");
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(value);
+      return true;
+    } catch {
+      // Fallback below
+    }
+  }
+  const ta = document.createElement("textarea");
+  ta.value = value;
+  ta.setAttribute("readonly", "");
+  ta.style.position = "fixed";
+  ta.style.left = "-9999px";
+  ta.style.opacity = "0";
+  document.body.append(ta);
+  ta.select();
+  let ok = false;
+  try {
+    ok = document.execCommand("copy");
+  } catch {
+    ok = false;
+  }
+  ta.remove();
+  return ok;
+}
+
+function splitWallOfText(text) {
+  const trimmed = String(text ?? "").trim();
+  if (trimmed.length < 90) return [trimmed];
+
+  const mergeSmallFragments = (items) => {
+    const merged = [];
+    for (const raw of items) {
+      const item = raw.trim();
+      if (!item) continue;
+      if (merged.length && (item.length < 10 || merged[merged.length - 1].length < 10)) {
+        merged[merged.length - 1] = `${merged[merged.length - 1]}${item}`;
+      } else {
+        merged.push(item);
+      }
+    }
+    return merged;
+  };
+
+  const rawTransitions = trimmed.split(
+    /(?<=[。！？；：，、\s])(?=(?:首先|其次|此外|另外|最後|因此|具體而言|需要注意的是))/
+  );
+  const transitionChunks = mergeSmallFragments(rawTransitions);
+
+  const result = [];
+  for (const chunk of transitionChunks) {
+    const sentences = chunk.match(/[^。]+[。]?/g) || [chunk];
+    const periodCount = (chunk.match(/。/g) || []).length;
+    if (periodCount >= 3 || (transitionChunks.length === 1 && periodCount >= 2 && !chunk.endsWith("。"))) {
+      const grouped = [];
+      for (let i = 0; i < sentences.length; i += 2) {
+        const pair = (sentences[i] + (sentences[i + 1] || "")).trim();
+        if (pair) grouped.push(pair);
+      }
+      result.push(...mergeSmallFragments(grouped));
+    } else {
+      result.push(chunk);
+    }
+  }
+  return result.length ? result : [trimmed];
+}
+
+function enhanceTurnAnswer(container) {
+  if (!container) return;
+
+  for (const codeEl of container.querySelectorAll("code")) {
+    const walker = document.createTreeWalker(codeEl, NodeFilter.SHOW_TEXT);
+    const textNodes = [];
+    let current;
+    while ((current = walker.nextNode())) textNodes.push(current);
+    for (const node of textNodes) {
+      const fixed = (node.nodeValue || "")
+        .replace(/[≧≥]/g, ">=")
+        .replace(/[≦≤]/g, "<=")
+        .replace(/≠/g, "!=")
+        .replace(/＝/g, "=");
+      if (fixed !== node.nodeValue) node.nodeValue = fixed;
+    }
+  }
+
+  for (const pre of container.querySelectorAll("pre")) {
+    if (pre.querySelector(".code-copy-btn")) continue;
+    const copyBtn = element("button", tr("複製"), "code-copy-btn");
+    copyBtn.type = "button";
+    copyBtn.setAttribute("aria-label", tr("複製程式碼"));
+    copyBtn.addEventListener("click", async () => {
+      const codeNode = pre.querySelector("code");
+      let codeText;
+      if (codeNode) {
+        codeText = codeNode.textContent || "";
+      } else {
+        const clone = pre.cloneNode(true);
+        for (const btn of clone.querySelectorAll(".code-copy-btn")) btn.remove();
+        codeText = clone.textContent || "";
+      }
+      await copyPlainText(codeText.replace(/\n$/, ""));
+      window.clearTimeout(copyBtn._copyTimer);
+      copyBtn.classList.add("is-copied");
+      copyBtn.textContent = tr("已複製");
+      copyBtn._copyTimer = window.setTimeout(() => {
+        copyBtn.classList.remove("is-copied");
+        copyBtn.textContent = tr("複製");
+      }, 1400);
+    });
+    pre.append(copyBtn);
+  }
+
+  if (
+    !container.querySelector("ul, ol, pre, blockquote, table") &&
+    container.children.length === 1 &&
+    container.firstElementChild?.tagName === "P"
+  ) {
+    const p = container.firstElementChild;
+    if (!p.querySelector("br, code, .math")) {
+      const raw = (p.textContent || "").trim();
+      if (raw.length >= 90) {
+        const parts = splitWallOfText(raw);
+        if (parts.length >= 2) {
+          p.replaceWith(...parts.map(part => element("p", part)));
+        }
+      }
+    }
+  }
+}
+
+// Verification caveats that do not call for action; they stay inside the answer's details.
+// Must match the server wording in server.ts and src/tutor.ts.
+const detailWarnings = [
+  "選擇題選項可能包含錯誤敘述，已排除作為事實依據。請參考題解或經確認的課程筆記。",
+  "Multiple-choice options may be incorrect and were excluded as factual evidence. Consult an explanation or verified course notes.",
+  "筆記另提及不同的 PDF 頁碼；請核對原文中的所有相關頁面。",
+  "This note mentions a different PDF page; verify all referenced pages in the original.",
+  "部分來源頁碼無法核實，已改以教材段落顯示。",
+  "A source page could not be verified and is shown as a passage instead.",
+  "對話超出上下文預算，部分較早對話未送入模型。",
+  "Some earlier conversation was omitted due to the context limit."
+];
+
+function splitWarning(warning) {
+  let rest = warning || "";
+  const details = detailWarnings.filter(message => rest.includes(message));
+  for (const message of details) rest = rest.replace(message, "");
+  return { details, visible: rest.replace(/\s{2,}/g, " ").trim() };
+}
+
 function showTurns() {
   const area = $("turns");
   area.replaceChildren();
@@ -225,7 +483,22 @@ function showTurns() {
     area.append(welcome);
     renderPromptChips();
   }
-  for (const turn of state.turns) {
+  const latestAnsweredIndexByChain = new Map();
+  for (let i = 0; i < state.turns.length; i++) {
+    const t = state.turns[i];
+    if ((t.mode === "hint" || t.mode === "debug") && t.status === "answered") {
+      const chainKey = t.root_turn_id ?? t.turn_id ?? `__idx_${i}`;
+      latestAnsweredIndexByChain.set(chainKey, i);
+    }
+  }
+  for (let i = 0; i < state.turns.length; i++) {
+    const turn = state.turns[i];
+    const isGuidedTurn = (turn.mode === "hint" || turn.mode === "debug") && turn.status === "answered";
+    const parsedTier = Number(turn.hint_tier);
+    const hintTier = [1, 2, 3].includes(parsedTier) ? parsedTier : null;
+    const chainKey = turn.root_turn_id ?? turn.turn_id ?? `__idx_${i}`;
+    const isLatestInChain = isGuidedTurn && latestAnsweredIndexByChain.get(chainKey) === i;
+
     const w = element("div", undefined, "turn");
     const userBox = element("div", undefined, "turn-user");
     userBox.append(element("h3", tr("你")), element("p", turn.question));
@@ -237,8 +510,12 @@ function showTurns() {
     avatar.referrerPolicy = "no-referrer";
     avatar.addEventListener("error", () => { avatar.style.display = "none"; });
     tutorHead.append(avatar, element("h3", "BIIBO"));
+    if (isGuidedTurn && hintTier && tierBadgeLabels[hintTier]) {
+      tutorHead.append(element("span", tr(tierBadgeLabels[hintTier]), `tier-badge tier-${hintTier}`));
+    }
     const answer = element("div", undefined, "turn-answer");
     answer.innerHTML = turn.html;
+    enhanceTurnAnswer(answer);
     tutorBox.append(tutorHead, answer);
     if (turn.citations?.length) {
       const sources = element("div", undefined, "sources");
@@ -252,50 +529,98 @@ function showTurns() {
           for (const page of pages) sources.append(button(c.label + " · " + tr("筆記標示的原 PDF") + " " + pageLabel(page), () => openDocument(c.source_id, { page })));
         }
       }
-      const citation = turn.citations.find(c => c.source_id && (c.page || ["pdf", "note", "personal"].includes(c.document_kind)));
-      sources.append(button(tr("加入到筆記"), () => noteFromTurn(turn, citation)));
       tutorBox.append(sources);
-      const detail = element("details");
-      detail.append(element("summary", tr("查看引用的內容")));
-      detail.append(element("p", tr("引用由模型選擇，請核對原文是否支持回答。")));
-      for (const c of turn.citations) {
-        const title = c.document_name && c.document_name !== c.source_name ? `${c.document_name} · ${c.source_name}` : c.source_name;
-        detail.append(element("p", c.label + " · " + title), element("blockquote", c.excerpt));
+    }
+    if (turn.citations?.length || turn.status === "answered") {
+      const citation = turn.citations?.length
+        ? turn.citations.find(c => c.source_id && (c.page || ["pdf", "note", "personal"].includes(c.document_kind)))
+        : undefined;
+      const noteRow = element("div", undefined, "turn-note-row");
+      noteRow.append(button(tr("加入到筆記"), () => noteFromTurn(turn, citation), "turn-note turn-note-btn"));
+      tutorBox.append(noteRow);
+    }
+    const warning = splitWarning(turn.warning);
+    if (turn.citations?.length || turn.retrieved_evidence?.length || turn.status !== "imported" || warning.details.length) {
+      const evidenceDetails = element("details", undefined, "turn-evidence");
+      const refCount = turn.retrieved_evidence?.length || turn.citations?.length || 0;
+      const summaryText = refCount ? `${tr("參考來源與檢索詳情")} (${refCount})` : tr("參考來源與檢索詳情");
+      evidenceDetails.append(element("summary", summaryText));
+      if (warning.details.length) {
+        const noteSec = element("div", undefined, "turn-evidence-section");
+        noteSec.append(element("h4", tr("查證提醒")), ...warning.details.map(message => element("p", message, "turn-caveat")));
+        evidenceDetails.append(noteSec);
       }
-      tutorBox.append(detail);
-    }
-    if (turn.retrieved_evidence?.length) {
-      const detail = element("details");
-      const evidenceTitle = turn.evidence_in_model_request === true
-        ? "查看模型請求中的參考段落"
-        : turn.evidence_in_model_request === false
-          ? "查看未送出模型的檢索段落"
-          : "查看參考段落（傳送狀態未知）";
-      detail.append(element("summary", tr(evidenceTitle)));
-      for (const c of turn.retrieved_evidence) {
-        const location = c.page ? `${c.source_name} · ${pageLabel(c.page)}` : c.document_name;
-        detail.append(button(location, () => openDocument(c.document_id, c)), element("blockquote", c.excerpt));
+
+      if (turn.citations?.length) {
+        const citeSec = element("div", undefined, "turn-evidence-section");
+        citeSec.append(element("h4", tr("引用原文")), element("p", tr("引用由模型選擇，請核對原文是否支持回答。"), "hint"));
+        for (const c of turn.citations) {
+          const title = c.document_name && c.document_name !== c.source_name ? `${c.document_name} · ${c.source_name}` : c.source_name;
+          const strongLine = element("p");
+          strongLine.append(element("strong", `${c.label} · ${title}`));
+          citeSec.append(strongLine, element("blockquote", c.excerpt));
+        }
+        evidenceDetails.append(citeSec);
       }
-      tutorBox.append(detail);
+
+      if (turn.retrieved_evidence?.length) {
+        const evSec = element("div", undefined, "turn-evidence-section");
+        const evidenceTitle = turn.evidence_in_model_request === true
+          ? "查看模型請求中的參考段落"
+          : turn.evidence_in_model_request === false
+            ? "查看未送出模型的檢索段落"
+            : "查看參考段落（傳送狀態未知）";
+        evSec.append(element("h4", tr(evidenceTitle)));
+        for (const c of turn.retrieved_evidence) {
+          const location = c.page ? `${c.source_name} · ${pageLabel(c.page)}` : c.document_name;
+          evSec.append(button(location, () => openDocument(c.document_id, c)), element("blockquote", c.excerpt));
+        }
+        evidenceDetails.append(evSec);
+      }
+
+      if (turn.status !== "imported") {
+        const usage = [];
+        if (typeof turn.prompt_tokens === "number") usage.push(`${english() ? "Input" : "輸入"} ${turn.prompt_tokens} tokens`);
+        if (typeof turn.output_tokens === "number") usage.push(`${english() ? "Output" : "輸出"} ${turn.output_tokens} tokens`);
+        if (typeof turn.reasoning_tokens === "number") usage.push(`${english() ? "Reasoning" : "推理"} ${turn.reasoning_tokens} tokens`);
+        evidenceDetails.append(element("div",
+          [tr(modes[turn.mode]), turn.retriever, turn.search_scope, turn.latency_ms == null ? "" : (turn.latency_ms / 1000).toFixed(2) + (english() ? " s" : " 秒"), ...usage].filter(Boolean).join(" · "), "meta"));
+      }
+      tutorBox.append(evidenceDetails);
     }
-    if (turn.status !== "imported") {
-      const usage = [];
-      if (typeof turn.prompt_tokens === "number") usage.push(`${english() ? "Input" : "輸入"} ${turn.prompt_tokens} tokens`);
-      if (typeof turn.output_tokens === "number") usage.push(`${english() ? "Output" : "輸出"} ${turn.output_tokens} tokens`);
-      if (typeof turn.reasoning_tokens === "number") usage.push(`${english() ? "Reasoning" : "推理"} ${turn.reasoning_tokens} tokens`);
-      tutorBox.append(element("div",
-        [tr(modes[turn.mode]), turn.retriever, turn.search_scope, turn.latency_ms == null ? "" : (turn.latency_ms / 1000).toFixed(2) + (english() ? " s" : " 秒"), ...usage].filter(Boolean).join(" · "), "meta"));
+    // Only a server that ignored the course scope is a real fault; other messages are neutral notes.
+    const scopeFault = tr("伺服器未確認課程檢索範圍，請重新啟動後端。");
+    const note = warning.visible.replace(scopeFault, "").trim();
+    if (note) tutorBox.append(element("p", tr(note), "turn-caveat"));
+    if (warning.visible.includes(scopeFault)) tutorBox.append(element("p", scopeFault, "alert"));
+    if (isLatestInChain && hintTier) {
+      const bar = element("div", undefined, "tier-escalation-bar");
+      if (hintTier === 1) {
+        const escalateBtn = element("button", tr("需要更多提示 → Tier 2 方法建議"), "tier-escalate-btn");
+        escalateBtn.type = "button";
+        escalateBtn.disabled = askInFlight;
+        escalateBtn.addEventListener("click", () => { requestNextHintTier(turn); });
+        bar.append(escalateBtn);
+      } else if (hintTier === 2) {
+        const escalateBtn = element("button", tr("需要程式片段 → Tier 3 少量範例"), "tier-escalate-btn");
+        escalateBtn.type = "button";
+        escalateBtn.disabled = askInFlight;
+        escalateBtn.addEventListener("click", () => { requestNextHintTier(turn); });
+        bar.append(escalateBtn);
+      } else if (hintTier === 3) {
+        bar.append(element("span", tr("已達最高提示層級 (Tier 3)"), "tier-max-label"));
+      }
+      tutorBox.append(bar);
     }
-    if (turn.warning) tutorBox.append(element("p", tr(turn.warning), "alert"));
-    if (turn.course_id === undefined && turn.status !== "imported") {
-      tutorBox.append(element("p", tr("此紀錄未標記課程，無法確認檢索範圍。"), "alert"));
-    }
-    if (!turn.citations?.length && turn.status === "answered") tutorBox.append(button(tr("加入到筆記"), () => noteFromTurn(turn), "turn-note"));
-    w.append(userBox, tutorBox);
+    w.append(turnLogLine(turn), userBox, tutorBox);
     area.append(w);
   }
   math(area);
-  area.scrollTop = area.scrollHeight;
+  if (state.turns.length && area.lastElementChild) {
+    area.lastElementChild.scrollIntoView({ behavior: "smooth", block: "start" });
+  } else {
+    area.scrollTop = 0;
+  }
 }
 async function refreshChats() {
   state.chats = await get("/api/conversations");
@@ -320,6 +645,12 @@ function bindForm(id, listener, status, fallback = "操作暫時無法完成，�
     finally { submit.disabled = false; }
   });
 }
+// The stage stays selected across questions and reloads until changed.
+try { $("stage").value = localStorage.getItem("aita-stage") || ""; } catch { /* Applies to this tab. */ }
+if ($("stage").selectedIndex < 0) $("stage").value = "";
+$("stage").addEventListener("change", () => {
+  try { localStorage.setItem("aita-stage", $("stage").value); } catch { /* Applies to this tab. */ }
+});
 $("chats").addEventListener("change",() => changeChat($("chats").value).catch(report));
 $("new-chat").addEventListener("click",() => changeChat("").catch(report));
 $("clear-selection").addEventListener("click",() => setSelection(""));
@@ -356,10 +687,79 @@ function mountPendingTurn(questionText) {
   return { pending, stageLabel };
 }
 
+function clearQuizQuestion() {
+  window.pendingQuizQuestion = null;
+  $("quiz-question-context").hidden = true;
+}
+window.clearQuizQuestion = clearQuizQuestion;
+$("quiz-question-clear")?.addEventListener("click", clearQuizQuestion);
+
+function formatEscalationQuestion(sourceTurn) {
+  const currentTier = [1, 2, 3].includes(Number(sourceTurn?.hint_tier)) ? Number(sourceTurn.hint_tier) : 1;
+  const nextTier = Math.min(3, currentTier + 1);
+  if (nextTier === 2) {
+    return tr("想看更具體的方法與排查步驟（Tier 2）");
+  }
+  return tr("請提供少量關鍵程式碼骨架提示（Tier 3）");
+}
+
+async function requestNextHintTier(sourceTurn) {
+  if (!sourceTurn || askInFlight) return;
+  askInFlight = true;
+  const displayQuestion = formatEscalationQuestion(sourceTurn);
+  if ($("chat-status")) $("chat-status").textContent = tr("正在檢索教材…");
+  setAskControlsDisabled(true);
+  const { pending, stageLabel } = mountPendingTurn(displayQuestion);
+  const stageTimers = [
+    window.setTimeout(() => {
+      stageLabel.textContent = tr("正在思考回覆…");
+      if ($("chat-status")) $("chat-status").textContent = tr("正在思考回覆…");
+    }, 650),
+    window.setTimeout(() => {
+      stageLabel.textContent = tr("正在整理來源與引用…");
+      if ($("chat-status")) $("chat-status").textContent = tr("正在整理來源與引用…");
+    }, 2200)
+  ];
+  let replied = false;
+  try {
+    const reply = await post("/api/ask", {
+      question: displayQuestion,
+      conversation_id: state.conversation || null,
+      scope: sourceTurn.scope ?? null,
+      course_id: sourceTurn.course_id ?? ($("search-scope")?.value === "course" ? ($("active-course")?.value || null) : null),
+      mode: sourceTurn.mode,
+      stage: sourceTurn.stage || $("stage").value || null,
+      escalate_from_turn_id: sourceTurn.turn_id
+    });
+    replied = true;
+    state.conversation = reply.conversation_id || state.conversation;
+    state.turns.push(reply);
+    showTurns();
+    await refreshChats();
+    if ($("chat-status")) {
+      $("chat-status").textContent = reply.status === "error" ? tr("保留問題，可再次送出。") : "";
+    }
+  } catch (error) {
+    if ($("chat-status")) {
+      $("chat-status").textContent = friendlyError(error, "無法送出提問，請確認本地模型服務正常後再試。");
+    }
+  } finally {
+    for (const id of stageTimers) window.clearTimeout(id);
+    pending?.remove();
+    askInFlight = false;
+    if (!replied) showTurns();
+    setAskControlsDisabled(false);
+  }
+}
+window.requestNextHintTier = requestNextHintTier;
+
 bindForm("ask",async () => {
-  const questionText = $("question").value;
+  if (askInFlight) return;
+  const questionText = $("question").value.trim();
+  if (!questionText) return;
+  askInFlight = true;
   $("chat-status").textContent = tr("正在檢索教材…");
-  $("chats").disabled = $("new-chat").disabled = true;
+  setAskControlsDisabled(true);
   const { pending, stageLabel } = mountPendingTurn(questionText);
   const stageTimers = [
     window.setTimeout(() => {
@@ -373,15 +773,18 @@ bindForm("ask",async () => {
   ];
   let replied = false;
   try {
-    const courseId = $("search-scope").value === "course" ? ($("active-course")?.value || null) : null;
+    const quizQuestion = window.pendingQuizQuestion || null;
+    const courseId = !quizQuestion && $("search-scope").value === "course" ? ($("active-course")?.value || null) : null;
     const reply = await post("/api/ask",{
       question:questionText,conversation_id:state.conversation||null,
-      scope:state.selected||null,course_id:courseId,mode:$("mode").value
+      scope:quizQuestion ? null : state.selected||null,course_id:courseId,mode:$("mode").value,stage:$("stage").value||null,
+      quiz_question:quizQuestion ? { session_id: quizQuestion.session_id, q_id: quizQuestion.q_id } : null
     });
     if (courseId && reply.course_id !== courseId) {
       reply.warning = [reply.warning, tr("伺服器未確認課程檢索範圍，請重新啟動後端。")].filter(Boolean).join(" ");
     }
     replied = true;
+    clearQuizQuestion();
     state.conversation = reply.conversation_id;
     state.turns.push(reply);
     if (reply.status !== "error") {
@@ -391,11 +794,15 @@ bindForm("ask",async () => {
     showTurns();
     await refreshChats();
     $("chat-status").textContent = reply.status === "error" ? tr("保留問題，可再次送出。") : "";
+  } catch (err) {
+    if (window.pendingQuizQuestion && err?.status === 410) clearQuizQuestion();
+    throw err;
   } finally {
     for (const id of stageTimers) window.clearTimeout(id);
     pending.remove();
+    askInFlight = false;
     if (!replied) showTurns();
-    $("chats").disabled = $("new-chat").disabled = false;
+    setAskControlsDisabled(false);
   }
 },"chat-status","無法送出提問，請確認本地模型服務正常後再試。");
 
@@ -421,18 +828,55 @@ async function refreshJobs() {
 async function uploadMaterialFiles(files, options = {}) {
   const supported = [...files].filter(f => /\.(pdf|md|txt)$/i.test(f.name));
   if (!supported.length) throw Error("僅支援 PDF、Markdown 或 TXT 檔案。");
-  for (const file of supported) {
-    const form = new FormData();
-    form.append("file", file);
-    if (options.originalId && !/\.pdf$/i.test(file.name)) form.append("original_id", options.originalId);
-    if (options.official && !options.personal) form.append("official", "true");
-    if (options.personal && !/\.pdf$/i.test(file.name)) form.append("personal", "true");
-    if (options.folderId) form.append("folder_id", options.folderId);
-    await api("/api/import", { method: "POST", body: form });
+  const BATCH_SIZE = 8;
+  for (let i = 0; i < supported.length; i += BATCH_SIZE) {
+    // Wait for import queue capacity to drain below threshold before every batch to avoid 429 queue-full errors.
+    for (let attempt = 0; attempt < 300; attempt++) {
+      const jobs = await get("/api/jobs").catch(() => []);
+      const pending = Array.isArray(jobs)
+        ? jobs.filter(j => j.state === "queued" || j.state === "processing").length
+        : 0;
+      if (pending <= 20) break;
+      await new Promise(resolve => setTimeout(resolve, 600));
+    }
+    const batch = supported.slice(i, i + BATCH_SIZE);
+    for (const file of batch) {
+      const buildForm = () => {
+        const form = new FormData();
+        form.append("file", file);
+        const isPdf = /\.pdf$/i.test(file.name);
+        const isNote = Boolean(options.originalId && !isPdf);
+        const isPersonal = Boolean(options.personal && !isPdf);
+        if (isNote) form.append("original_id", options.originalId);
+        if (isPersonal) form.append("personal", "true");
+        if (!isNote && !isPersonal) {
+          if (options.official) form.append("official", "true");
+          else if (options.official === false) form.append("official", "false");
+        }
+        if (options.folderId) form.append("folder_id", options.folderId);
+        return form;
+      };
+      for (let retry = 0; retry < 5; retry++) {
+        try {
+          await api("/api/import", { method: "POST", body: buildForm() });
+          break;
+        } catch (err) {
+          if (err?.status === 429 && retry < 4) {
+            await new Promise(resolve => setTimeout(resolve, 1000 * (retry + 1)));
+            continue;
+          }
+          throw err;
+        }
+      }
+    }
+    if (typeof options.onProgress === "function") {
+      options.onProgress(Math.min(i + batch.length, supported.length), supported.length);
+    }
   }
   await refreshJobs();
   return supported;
 }
+window.uploadMaterialFiles = uploadMaterialFiles;
 
 let importKindContext = "";
 
@@ -452,34 +896,81 @@ function updateMaterialFileLabel() {
   else meta.textContent = `${files[0].name} (+${files.length - 1})`;
 }
 
-const intakeTabs = ["material", "syllabus"];
+const intakeTabs = ["material", "syllabus", "project"];
 
 function selectIntakeTab(panel, focus = false) {
   for (const item of intakeTabs) {
     const active = item === panel;
     const tab = $(`intake-${item}-tab`);
-    tab.setAttribute("aria-selected", String(active));
-    tab.tabIndex = active ? 0 : -1;
-    $(`intake-${item}`).hidden = !active;
-    if (active && focus) tab.focus();
+    const pane = $(`intake-${item}`);
+    if (tab) {
+      tab.setAttribute("aria-selected", String(active));
+      tab.tabIndex = active ? 0 : -1;
+    }
+    if (pane) pane.hidden = !active;
+    if (active && focus && tab) tab.focus();
+  }
+  if (panel === "project" && typeof syncAllCustomSelects === "function") {
+    syncAllCustomSelects();
   }
 }
 
 function showIntakeDialog(panel) {
   selectIntakeTab(panel);
   if (!$("import-dialog").open) $("import-dialog").showModal();
-  $(`intake-${panel}-tab`).focus();
+  $(`intake-${panel}-tab`)?.focus();
 }
+window.showIntakeDialog = showIntakeDialog;
 
 for (const [index, item] of intakeTabs.entries()) {
   const tab = $(`intake-${item}-tab`);
+  if (!tab) continue;
   tab.addEventListener("click", () => selectIntakeTab(item));
   tab.addEventListener("keydown", event => {
-    const next = { Home: 0, End: intakeTabs.length - 1, ArrowLeft: 1 - index, ArrowRight: 1 - index }[event.key];
+    const next = {
+      Home: 0,
+      End: intakeTabs.length - 1,
+      ArrowLeft: (index - 1 + intakeTabs.length) % intakeTabs.length,
+      ArrowRight: (index + 1) % intakeTabs.length
+    }[event.key];
     if (next === undefined) return;
     event.preventDefault();
     selectIntakeTab(intakeTabs[next], true);
   });
+}
+
+function isFolderOfficialInState(folderId) {
+  let cur = folderId || null;
+  const visited = new Set();
+  while (cur && !visited.has(cur)) {
+    visited.add(cur);
+    const f = (state.folders || []).find(item => item.id === cur);
+    if (!f) return false;
+    if (typeof f.official === "boolean") return f.official;
+    cur = f.parent_id;
+  }
+  return false;
+}
+
+function syncOfficialCheckboxWithFolder() {
+  const folderId = $("import-folder")?.value || "";
+  const officialBox = $("official");
+  const officialWrap = $("import-official-wrap");
+  const isNoteOrPersonal = importKindContext === "personal" || importKindContext === "note" || Boolean($("original")?.value);
+  if (officialWrap) officialWrap.hidden = isNoteOrPersonal;
+  if (!officialBox) return;
+  if (isNoteOrPersonal) {
+    officialBox.checked = false;
+    delete officialBox.dataset.autoFromFolder;
+    return;
+  }
+  if (folderId && isFolderOfficialInState(folderId)) {
+    officialBox.checked = true;
+    officialBox.dataset.autoFromFolder = "1";
+  } else if (officialBox.dataset.autoFromFolder === "1") {
+    officialBox.checked = false;
+    delete officialBox.dataset.autoFromFolder;
+  }
 }
 
 function openImportDialog(kind = "", preselectedFolderId = "") {
@@ -487,6 +978,7 @@ function openImportDialog(kind = "", preselectedFolderId = "") {
   $("import-form").reset();
   $("import-status").textContent = "";
   $("preview").hidden = true;
+  if ($("official")) delete $("official").dataset.autoFromFolder;
   if ($("import-folder-rec")) {
     $("import-folder-rec").hidden = true;
     $("import-folder-rec").replaceChildren();
@@ -533,9 +1025,17 @@ function openImportDialog(kind = "", preselectedFolderId = "") {
   } else {
     fileInput.accept = ".pdf,.md,.txt";
   }
+  syncOfficialCheckboxWithFolder();
   updateMaterialFileLabel();
   showIntakeDialog("material");
 }
+window.openImportDialog = openImportDialog;
+window.syncOfficialCheckboxWithFolder = syncOfficialCheckboxWithFolder;
+$("import-folder")?.addEventListener("change", syncOfficialCheckboxWithFolder);
+$("original")?.addEventListener("change", syncOfficialCheckboxWithFolder);
+$("official")?.addEventListener("change", () => {
+  delete $("official").dataset.autoFromFolder;
+});
 
 document.querySelectorAll("[data-close]").forEach(b => b.addEventListener("click",() => b.closest("dialog").close()));
 $("import-open").addEventListener("click",() => openImportDialog(""));
@@ -714,13 +1214,9 @@ function syncCustomModelField() {
 
 function syncModelReliability() {
   const note = $("model-reliability-note");
-  const isSmallModel = state.draftProvider === "ollama" && /^qwen3\.5:(?:0\.8|2)b(?::latest)?$/i.test(getSelectedModelValue());
-  note.hidden = !isSmallModel;
-  note.textContent = isSmallModel
-    ? (english()
-      ? "Local tests found substantial errors with this model, even when relevant sources were retrieved. Consider a larger installed model and check citations."
-      : "本機測試中，此模型即使找到相關教材仍有重大錯誤。可考慮較大的已安裝模型，並核對引用。")
-    : "";
+  if (!note) return;
+  note.hidden = true;
+  note.textContent = "";
 }
 
 let cloudKeyProvider = "";
@@ -896,11 +1392,26 @@ function getSelectedModelValue() {
   return select.value;
 }
 
+function renderEmbeddingModel() {
+  const option = document.querySelector('#retriever option[value="dense"]');
+  if (option && state.embeddingModel) option.textContent = `${english() ? 'Semantic' : '語意檢索'} · ${state.embeddingModel}`;
+}
+
 async function loadPreferences() {
   const p = await get("/api/settings");
   state.provider = p.provider || "ollama";
   state.draftProvider = state.provider;
   state.modelName = p.model;
+  state.modelReliabilityCautions = p.model_reliability_cautions || {};
+  state.embeddingModel = p.embedding_model;
+  state.mineruUrl = p.mineru_url || "";
+  state.defaultMineruUrl = p.default_mineru_url || "http://127.0.0.1:8000";
+  state.effectiveMineruUrl = p.effective_mineru_url || state.defaultMineruUrl;
+  if ($("mineru-url")) {
+    $("mineru-url").value = state.mineruUrl;
+    $("mineru-url").placeholder = state.defaultMineruUrl;
+  }
+  renderEmbeddingModel();
   savedCliOptions = p.cli_options || {};
   $("mode").value = $("preferred-mode").value = p.mode;
   $("model").replaceChildren(new Option(p.model, p.model));
@@ -1020,20 +1531,24 @@ function renderRuntimeStatusLine() {
     } else if (group === "cli") {
       parts.push(isEn ? `Local CLI adaptive · ${fmtCtx} context` : `本機 CLI 自適應 · ${fmtCtx} context`);
     } else {
-      parts.push(isEn ? `Cloud adaptive · Scales to model limit (${fmtCtx} context)` : `雲端自適應 · 依模型上限調整（${fmtCtx} context）`);
+      parts.push(c.context_limit || c.input_limit
+        ? (isEn ? `Cloud adaptive · Budget based on detected limit (${fmtCtx} context)` : `雲端自適應 · 依偵測上限調整預算（${fmtCtx} context）`)
+        : (isEn ? `Cloud adaptive · Estimated budget (${fmtCtx} context)` : `雲端自適應 · 估算預算（${fmtCtx} context）`));
     }
   } else {
     const detected = c.context_limit || c.input_limit;
     if (detected) {
       parts.push(isEn ? `Detected limit: ${detected.toLocaleString("en-US")} tokens` : `偵測上限 ${detected.toLocaleString("en-US")} tokens`);
     } else if (c.known_context_limit) {
-      parts.push(isEn ? `Model window: ${c.known_context_limit.toLocaleString("en-US")} tokens` : `模型視窗上限 ${c.known_context_limit.toLocaleString("en-US")} tokens`);
+      parts.push(isEn ? `Estimated model window: ${c.known_context_limit.toLocaleString("en-US")} tokens` : `估計模型視窗上限 ${c.known_context_limit.toLocaleString("en-US")} tokens`);
     } else {
       parts.push(isEn ? "Model limit unknown · Configure for your hardware" : "模型上限未知 · 可依硬體自行調整");
     }
     const outLim = c.output_limit || c.known_output_limit;
     if (outLim) {
-      parts.push(isEn ? `Max output ${outLim.toLocaleString("en-US")}` : `輸出上限 ${outLim.toLocaleString("en-US")}`);
+      parts.push(c.output_limit
+        ? (isEn ? `Detected max output ${outLim.toLocaleString("en-US")}` : `偵測輸出上限 ${outLim.toLocaleString("en-US")}`)
+        : (isEn ? `Estimated max output ${outLim.toLocaleString("en-US")}` : `估計輸出上限 ${outLim.toLocaleString("en-US")}`));
     }
   }
 
@@ -1431,21 +1946,64 @@ $("test-engine")?.addEventListener("click", async () => {
   }
 });
 
-function openSettings() {
+$("test-mineru")?.addEventListener("click", async () => {
+  const btn = $("test-mineru");
+  const status = $("mineru-status");
+  const urlVal = ($("mineru-url")?.value || "").trim();
+  if (!btn || !status) return;
+  btn.disabled = true;
+  status.classList.remove("is-error", "is-ok");
+  status.textContent = english() ? "Testing local MinerU connection…" : "正在測試本機 MinerU 連線…";
+  try {
+    const res = await post("/api/mineru/test", { mineru_url: urlVal });
+    const secs = typeof res.latency_ms === "number" ? (res.latency_ms / 1000).toFixed(2) : "0";
+    status.classList.add("is-ok");
+    status.textContent = english()
+      ? `Connected to MinerU (${res.url} · ${res.api_mode}) in ${secs}s.`
+      : `連線成功！MinerU 服務就緒（${res.url} · ${res.api_mode} · ${secs} 秒）。`;
+  } catch (error) {
+    status.classList.add("is-error");
+    status.textContent = friendlyError(
+      error,
+      "無法連線至本機 MinerU，請確認服務已啟動且位址為本機 HTTP 位址。"
+    );
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+function openSettings(options = {}) {
   draftCliOptions = { ...savedCliOptions };
+  if ($("mineru-settings-section")) {
+    $("mineru-settings-section").open = Boolean(options && options.focusMineru);
+  }
   $("runtime-settings").open = false;
   const idxStatus = $("runtime-index-status");
   if (idxStatus) {
     idxStatus.textContent = "";
     idxStatus.classList.remove("is-error");
   }
+  if ($("mineru-url")) {
+    $("mineru-url").value = state.mineruUrl || "";
+    $("mineru-url").placeholder = state.defaultMineruUrl || "http://127.0.0.1:8000";
+  }
+  const mineruStatus = $("mineru-status");
+  if (mineruStatus) {
+    mineruStatus.textContent = "";
+    mineruStatus.classList.remove("is-error", "is-ok");
+  }
   $("settings-dialog").showModal();
+  if (options && options.focusMineru) {
+    $("mineru-settings-section")?.scrollIntoView({ behavior: "smooth", block: "center" });
+    window.setTimeout(() => $("mineru-url")?.focus(), 40);
+  }
   detectModels(false);
   refreshRuntimeLimit();
 }
-$("settings-open").addEventListener("click", openSettings);
+window.openSettings = openSettings;
+$("settings-open").addEventListener("click", () => openSettings());
 $("settings-dialog").addEventListener("close", () => { $("cloud-key").value = ""; });
-$("model-status-badge")?.addEventListener("click", openSettings);
+$("model-status-badge")?.addEventListener("click", () => openSettings());
 $("refresh-models").onclick = () => detectModels(true);
 
 bindForm("settings-form", async () => {
@@ -1465,6 +2023,7 @@ bindForm("settings-form", async () => {
       cli_options: readDraftCliOptions(),
       retriever: $("retriever").value,
       language: $("response-language").value,
+      mineru_url: ($("mineru-url")?.value || "").trim(),
       runtime: {
         mode: runtimeState.mode,
         context: runtimeState.context,
@@ -1477,6 +2036,9 @@ bindForm("settings-form", async () => {
   }), "/api/settings");
   state.provider = provider;
   state.modelName = model;
+  state.mineruUrl = saved.mineru_url || "";
+  state.defaultMineruUrl = saved.default_mineru_url || state.defaultMineruUrl;
+  state.effectiveMineruUrl = saved.effective_mineru_url || state.defaultMineruUrl;
   savedCliOptions = saved.cli_options || {};
   $("mode").value = mode;
   $("settings-dialog").close();
@@ -1532,6 +2094,19 @@ function recordDate(created) {
   }).format(date) };
 }
 
+// Time and AI CUP stage of one logged turn; older turns have neither.
+function turnLogLine(turn) {
+  const date = recordDate(turn.created_at);
+  const line = element("p", undefined, "turn-log");
+  if (date) {
+    const time = element("time", date.label);
+    time.dateTime = date.iso;
+    line.append(time);
+  } else line.append(element("span", tr("時間未記錄")));
+  line.append(element("span", "· " + tr(stages[turn.stage] || "階段未標記")));
+  return line;
+}
+
 function showRecordMessage(text) {
   $("record-view").replaceChildren(element("p", text, "record-view-message"));
 }
@@ -1576,6 +2151,7 @@ async function previewRecord(item, kind, trigger) {
       view.replaceChildren(previewMessage(tr("匯入紀錄"), result.html, result.content, "tutor"));
     } else if (result.length) {
       view.replaceChildren(...result.flatMap(turn => [
+        turnLogLine(turn),
         previewMessage(tr("你"), turn.question_html, turn.question, "you"),
         previewMessage(tr("BIIBO 助教"), turn.html, turn.answer, "tutor"),
       ]));
@@ -1705,6 +2281,7 @@ $("records-export").addEventListener("submit", async event => {
   }
 });
 document.addEventListener("aita-language", () => {
+  renderEmbeddingModel();
   refreshJobs().catch(report);
   refreshChats().catch(report);
   showTurns();
@@ -1728,6 +2305,7 @@ function syncAllCustomSelects() {
   for (let i = customSelectSyncers.length - 1; i >= 0; i--) {
     const entry = customSelectSyncers[i];
     if (!entry.select.isConnected) {
+      entry.observer?.disconnect();
       customSelectSyncers.splice(i, 1);
       continue;
     }
@@ -1871,7 +2449,7 @@ function enhanceBrandSelect(select) {
   select.addEventListener("change", sync);
   select.addEventListener("focus", () => trigger.focus());
   select.form?.addEventListener("reset", () => queueMicrotask(sync));
-  customSelectSyncers.push({ select, sync });
+  customSelectSyncers.push({ select, sync, observer });
   sync();
 }
 

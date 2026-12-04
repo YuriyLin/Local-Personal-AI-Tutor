@@ -42,16 +42,26 @@
 
   const hiddenCourseIds = new Set();
   let activeTypeFilter = "all"; // all | lecture | exam | holiday | activity | custom
+  let activeCourseFilter = "all"; // all | course | project
 
   // Course editor modal state
-  let editorCourseId = null; // null = creating manual course
+  let editorCourseId = null; // null = creating manual course/project
+  let editorWorkspaceType = "course";
   let editorTab = "basic";
   let editorColor = "mint";
   let editorWeekdays = [1];
   let editorWeeks = [];
+  let editorStages = [];
   let editorExams = [];
   let deleteConfirmTimer = 0;
   let deleteArmed = false;
+
+  function isProjectWorkspace(course) {
+    if (!course) return false;
+    if (course.workspace_type === "project") return true;
+    if (course.workspace_type === "course") return false;
+    return !Array.isArray(course.weeks) || course.weeks.length === 0;
+  }
 
   // Custom event modal state
   let editingEventId = null;
@@ -115,12 +125,18 @@
   }
 
   function parseExplicitDate(raw, fallbackYear) {
-    const text = String(raw || "").trim();
+    const text = String(raw || "").normalize("NFKC").trim();
     if (!text) return null;
     const isoMatch = text.match(/\b(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})\b/);
     if (isoMatch) {
       const iso = `${isoMatch[1]}-${pad2(isoMatch[2])}-${pad2(isoMatch[3])}`;
       if (isValidIso(iso)) return iso;
+    }
+    const fullZhMatch = text.match(/(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日?/);
+    if (fullZhMatch) {
+      const iso = `${fullZhMatch[1]}-${pad2(fullZhMatch[2])}-${pad2(fullZhMatch[3])}`;
+      if (isValidIso(iso)) return iso;
+      return null;
     }
     const year = fallbackYear || new Date().getFullYear();
     const zhMatch = text.match(/(\d{1,2})\s*月\s*(\d{1,2})\s*日?/);
@@ -133,12 +149,18 @@
       const iso = `${year}-${pad2(mdMatch[1])}-${pad2(mdMatch[2])}`;
       if (isValidIso(iso)) return iso;
     }
-    const months = { jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, sept: 9, oct: 10, nov: 11, dec: 12 };
-    const enMatch = text.match(/\b(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s*(\d{4}))?\b/i);
+    const months = { jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12 };
+    const monthPat = "(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)";
+    const enMatch = text.match(new RegExp(`\\b${monthPat}\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?(?:,?\\s*(\\d{4}))?\\b`, "i"));
     if (enMatch) {
-      const m = months[enMatch[1].toLowerCase()];
+      const m = months[enMatch[1].slice(0, 3).toLowerCase()];
       const y = enMatch[3] ? Number(enMatch[3]) : year;
       const iso = `${y}-${pad2(m)}-${pad2(enMatch[2])}`;
+      if (isValidIso(iso)) return iso;
+    }
+    const dayFirstMatch = text.match(new RegExp(`\\b(\\d{1,2})(?:st|nd|rd|th)?\\s+${monthPat}\\.?,?\\s+(\\d{4})\\b`, "i"));
+    if (dayFirstMatch) {
+      const iso = `${dayFirstMatch[3]}-${pad2(months[dayFirstMatch[2].slice(0, 3).toLowerCase()])}-${pad2(dayFirstMatch[1])}`;
       if (isValidIso(iso)) return iso;
     }
     return null;
@@ -341,12 +363,13 @@
     const anchor = course.schedule?.start_date_override || calendarSettings.semester_start_date;
     const weekdays = course.schedule?.weekdays?.length ? course.schedule.weekdays : [1];
     const anchorYear = anchor && isValidIso(anchor) ? Number(anchor.slice(0, 4)) : new Date().getFullYear();
+    const projectMode = isProjectWorkspace(course);
 
     const candidates = [];
     const add = (title, date, kind) => {
       if (!date || date < today) return;
       const days = diffUtcDays(today, date);
-      if (days <= 30) candidates.push({ title, date, days, urgent: kind !== "activity" });
+      if (projectMode || days <= 30) candidates.push({ title, date, days, urgent: kind !== "activity" });
     };
     const scheduledWeeks = new Set();
     for (const ex of course.exams || []) {
@@ -366,8 +389,24 @@
       }
     }
     candidates.sort((a, b) => a.date.localeCompare(b.date));
-    const upcoming = candidates.find(item => item.urgent);
+    const upcoming = candidates.find(item => item.urgent) || (projectMode ? candidates[0] : undefined);
     return { next: upcoming || candidates[0], upcoming };
+  }
+
+  function updateCarouselScrollState() {
+    const grid = $("courses-grid");
+    const carousel = $("courses-carousel");
+    const prevBtn = $("courses-scroll-prev");
+    const nextBtn = $("courses-scroll-next");
+    if (!grid || !carousel) return;
+    const maxScroll = Math.max(0, grid.scrollWidth - grid.clientWidth);
+    const hasOverflow = maxScroll > 2;
+    const canLeft = hasOverflow && grid.scrollLeft > 2;
+    const canRight = hasOverflow && grid.scrollLeft < maxScroll - 2;
+    carousel.classList.toggle("has-scroll-left", canLeft);
+    carousel.classList.toggle("has-scroll-right", canRight);
+    if (prevBtn) prevBtn.disabled = !canLeft;
+    if (nextBtn) nextBtn.disabled = !canRight;
   }
 
   // ============================================================
@@ -376,31 +415,84 @@
   function renderCoursesGrid() {
     const grid = $("courses-grid");
     const empty = $("courses-empty");
+    const filteredEmpty = $("courses-filtered-empty");
+    const controls = $("courses-controls");
+    const carousel = $("courses-carousel");
     const headerActions = $("courses-header-actions");
     if (!grid || !empty) return;
 
-    if (!coursesData.length) {
+    const totalAll = coursesData.length;
+    const projectCount = coursesData.filter(isProjectWorkspace).length;
+    const courseCount = totalAll - projectCount;
+
+    for (const btn of document.querySelectorAll(".courses-filter-btn")) {
+      const f = btn.dataset.courseFilter;
+      btn.setAttribute("aria-pressed", String(f === activeCourseFilter));
+      const lbl = btn.querySelector(".courses-filter-label");
+      if (lbl) {
+        lbl.textContent = f === "project"
+          ? (english() ? "Projects" : "專案")
+          : f === "course"
+            ? (english() ? "Courses" : "課程")
+            : (english() ? "All" : "全部");
+      }
+      const badge = btn.querySelector("[data-filter-count]");
+      if (badge) {
+        badge.textContent = String(f === "project" ? projectCount : f === "course" ? courseCount : totalAll);
+      }
+    }
+
+    if (!totalAll) {
       grid.hidden = true;
+      if (carousel) carousel.hidden = true;
+      if (controls) controls.hidden = true;
+      if (filteredEmpty) filteredEmpty.hidden = true;
       empty.hidden = false;
       if (headerActions) headerActions.hidden = true;
       grid.replaceChildren();
       return;
     }
 
-    grid.hidden = false;
     empty.hidden = true;
+    if (controls) controls.hidden = false;
     if (headerActions) headerActions.hidden = false;
+
+    const filteredCourses = coursesData.filter(c => {
+      if (activeCourseFilter === "project") return isProjectWorkspace(c);
+      if (activeCourseFilter === "course") return !isProjectWorkspace(c);
+      return true;
+    });
+
+    if (!filteredCourses.length) {
+      grid.hidden = true;
+      if (carousel) carousel.hidden = true;
+      if (filteredEmpty) {
+        filteredEmpty.hidden = false;
+        filteredEmpty.textContent = activeCourseFilter === "project"
+          ? (english() ? "No projects yet. Click “+ New Project” above to create one." : "目前還沒有專案空間，可點擊右上角「＋ 建立專案」。")
+          : (english() ? "No courses yet. Import a syllabus or create a course above." : "目前還沒有週次課程，可點擊右上角「＋ 匯入課綱」或「＋ 手動新增課程」。");
+      }
+      grid.replaceChildren();
+      updateCarouselScrollState();
+      return;
+    }
+
+    if (filteredEmpty) filteredEmpty.hidden = true;
+    if (carousel) carousel.hidden = false;
+    grid.hidden = false;
     const frag = document.createDocumentFragment();
 
-    for (const course of coursesData) {
+    for (const course of filteredCourses) {
       const p = getPalette(course.schedule?.color);
+      const isProject = isProjectWorkspace(course);
       const weeks = course.weeks || [];
+      const stages = Array.isArray(course.stages) ? course.stages : [];
       const lectureWeeks = weeks.filter(w => w.requires_material !== false && (w.week_type || "lecture") === "lecture");
       const readyWeeks = lectureWeeks.filter(w => Number(w.material_count || 0) > 0);
       const pct = lectureWeeks.length ? Math.round((readyWeeks.length / lectureWeeks.length) * 100) : 100;
       const { next, upcoming } = findNextMilestone(course);
 
-      const card = element("article", undefined, "course-card");
+      const card = element("article", undefined, `course-card${isProject ? " is-project-card" : ""}`);
       card.style.setProperty("--course-accent", p.accent);
       card.style.setProperty("--course-tint", p.tint);
       card.style.setProperty("--course-ink", p.ink);
@@ -429,63 +521,140 @@
       menu.setAttribute("popover", "auto");
       const menuButton = element("button", "⋯", "course-card-menu-button");
       menuButton.type = "button";
-      menuButton.title = english() ? "Course actions" : "課程操作";
+      menuButton.title = isProject
+        ? (english() ? "Project actions" : "專案操作")
+        : (english() ? "Course actions" : "課程操作");
       menuButton.setAttribute("aria-label", `${menuButton.title} · ${course.course_title}`);
       menuButton.setAttribute("popovertarget", menu.id);
       const closeMenu = () => {
         menu.hidePopover();
         menuButton.focus();
       };
+      if (isProject) {
+        menu.append(
+          button(english() ? "Import project materials" : "匯入專案資料", () => {
+            closeMenu();
+            location.href = `/?course=${encodeURIComponent(course.id)}&import=1`;
+          }),
+          button(english() ? "Edit project settings" : "編輯專案設定", () => {
+            closeMenu();
+            openCourseEditor(course);
+          })
+        );
+      } else {
+        menu.append(
+          button(english() ? "Update syllabus (AI re-import)" : "更新課綱（AI 重新匯入）", () => {
+            closeMenu();
+            window.openSyllabusDialogForCourse?.(course);
+          })
+        );
+      }
       menu.append(
-        button(english() ? "Update syllabus (AI re-import)" : "更新課綱（AI 重新匯入）", () => {
-          closeMenu();
-          window.openSyllabusDialogForCourse?.(course);
-        }),
-        button(english() ? "Remove course plan" : "移除課程規劃", async () => {
-          closeMenu();
-          if (!window.confirm(english()
-            ? `Remove the plan for “${course.course_title}”? Materials, notes, and folders are kept.`
-            : `移除「${course.course_title}」的課程規劃？已上傳的教材、筆記與資料夾會保留。`)) return;
-          menuButton.disabled = true;
-          try {
-            await deleteCourse(course.id);
-            (grid.querySelector(".course-card-menu-button") || $("courses-empty-create"))?.focus();
-          } finally {
-            menuButton.disabled = false;
-          }
-        }, "course-card-remove")
+        button(
+          isProject
+            ? (english() ? "Remove project" : "移除專案規劃")
+            : (english() ? "Remove course plan" : "移除課程規劃"),
+          async () => {
+            closeMenu();
+            const ok = await window.biiboConfirm({
+              title: isProject
+                ? (english() ? "Remove project plan?" : "移除專案規劃？")
+                : (english() ? "Remove course plan?" : "移除課程規劃？"),
+              message: isProject
+                ? (english()
+                    ? `This will remove the project workspace “${course.course_title}”. Uploaded materials, notes, and folders will be kept.`
+                    : `將移除「${course.course_title}」的專案規劃，已上傳的教材、筆記與資料夾皆會完整保留。`)
+                : (english()
+                    ? `This will remove the course plan for “${course.course_title}”. Uploaded materials, notes, and folders will be kept.`
+                    : `將移除「${course.course_title}」的規劃，已上傳的教材、筆記與資料夾皆會完整保留。`),
+              confirmLabel: tr("確定移除"),
+              cancelLabel: tr("取消"),
+              tone: "danger"
+            });
+            if (!ok) return;
+            menuButton.disabled = true;
+            try {
+              await deleteCourse(course.id);
+              (grid.querySelector(".course-card-menu-button") || $("courses-empty-create"))?.focus();
+            } finally {
+              menuButton.disabled = false;
+            }
+          },
+          "course-card-remove"
+        )
       );
       titleRow.append(menuButton, menu);
 
       const scheduleMeta = element("p", undefined, "course-card-schedule");
-      const schedParts = [formatWeekdayList(course.schedule?.weekdays)];
-      if (course.schedule?.location) schedParts.push(course.schedule.location);
-      if (course.schedule?.start_date_override) {
-        schedParts.push(english()
-          ? `Starts ${course.schedule.start_date_override}`
-          : `開學 ${course.schedule.start_date_override}`);
+      if (isProject) {
+        const projParts = [tr("專案 / 競賽")];
+        if (course.schedule?.location) projParts.push(course.schedule.location);
+        scheduleMeta.textContent = projParts.join(" · ");
+      } else {
+        const schedParts = [formatWeekdayList(course.schedule?.weekdays)];
+        if (course.schedule?.location) schedParts.push(course.schedule.location);
+        if (course.schedule?.start_date_override) {
+          schedParts.push(english()
+            ? `Starts ${course.schedule.start_date_override}`
+            : `開學 ${course.schedule.start_date_override}`);
+        }
+        scheduleMeta.textContent = schedParts.join(" · ");
       }
-      scheduleMeta.textContent = schedParts.join(" · ");
       scheduleMeta.title = scheduleMeta.textContent;
       head.append(titleRow, scheduleMeta);
 
-      // Unboxed inline metadata row (zero-pill discipline)
-      const metaRow = element("p", undefined, "course-card-meta");
-      metaRow.append(element("span", english()
-        ? `${weeks.length} units · Slides ${readyWeeks.length}/${lectureWeeks.length}`
-        : `${weeks.length} 週單元 · 講義 ${readyWeeks.length}/${lectureWeeks.length}`));
-      metaRow.append(element("span", `${pct}%`, "course-progress-pct"));
+      // Info block: differentiated for Course vs Project
+      const info = element("div", undefined, "course-card-info");
+      if (isProject) {
+        const totalDocs = Number(course.total_materials_count ?? stages.reduce((acc, s) => acc + Number(s.material_count || 0), 0));
+        const projectTodos = customEvents.filter(e => e.course_id === course.id);
+        const doneTodos = projectTodos.filter(e => e.completed).length;
 
-      // Progress track
-      const track = element("div", undefined, "course-progress-track");
-      track.setAttribute("role", "progressbar");
-      track.setAttribute("aria-label", english() ? "Slide coverage" : "講義備齊進度");
-      track.setAttribute("aria-valuemin", "0");
-      track.setAttribute("aria-valuemax", "100");
-      track.setAttribute("aria-valuenow", String(pct));
-      const fill = element("div", undefined, "course-progress-fill");
-      fill.style.width = `${pct}%`;
-      track.append(fill);
+        const metaRow = element("p", undefined, "course-card-meta");
+        metaRow.append(element("span", english()
+          ? `${stages.length} categories · ${totalDocs} files`
+          : `${stages.length} 個分類 · ${totalDocs} 份資料`));
+        if (projectTodos.length > 0) {
+          metaRow.append(element("span", english() ? `${doneTodos}/${projectTodos.length} tasks` : `待辦 ${doneTodos}/${projectTodos.length}`, "course-progress-pct"));
+        } else {
+          const officialCount = stages.filter(s => s.official).length;
+          if (officialCount > 0) {
+            metaRow.append(element("span", english() ? `${officialCount} official` : `${officialCount} 官方規範`, "course-progress-pct"));
+          }
+        }
+        info.append(metaRow);
+
+        if (projectTodos.length > 0) {
+          const todoPct = Math.round((doneTodos / projectTodos.length) * 100);
+          const track = element("div", undefined, "course-progress-track");
+          track.setAttribute("role", "progressbar");
+          track.setAttribute("aria-label", english() ? "Project tasks progress" : "專案待辦進度");
+          track.setAttribute("aria-valuemin", "0");
+          track.setAttribute("aria-valuemax", "100");
+          track.setAttribute("aria-valuenow", String(todoPct));
+          const fill = element("div", undefined, "course-progress-fill");
+          fill.style.width = `${todoPct}%`;
+          track.append(fill);
+          info.append(track);
+        }
+      } else {
+        const metaRow = element("p", undefined, "course-card-meta");
+        metaRow.append(element("span", english()
+          ? `${weeks.length} units · Slides ${readyWeeks.length}/${lectureWeeks.length}`
+          : `${weeks.length} 週單元 · 講義 ${readyWeeks.length}/${lectureWeeks.length}`));
+        metaRow.append(element("span", `${pct}%`, "course-progress-pct"));
+
+        const track = element("div", undefined, "course-progress-track");
+        track.setAttribute("role", "progressbar");
+        track.setAttribute("aria-label", english() ? "Slide coverage" : "講義備齊進度");
+        track.setAttribute("aria-valuemin", "0");
+        track.setAttribute("aria-valuemax", "100");
+        track.setAttribute("aria-valuenow", String(pct));
+        const fill = element("div", undefined, "course-progress-fill");
+        fill.style.width = `${pct}%`;
+        track.append(fill);
+        info.append(metaRow, track);
+      }
 
       // Next milestone or summary
       const footInfo = element("p", undefined, next ? "course-card-milestone" : "course-card-summary");
@@ -499,9 +668,12 @@
         footInfo.append(element("span", name || next.title, "course-card-milestone-text"), element("span", `· ${shortDate}`));
         footInfo.title = `${name || next.title} · ${shortDate}`;
       } else {
-        footInfo.textContent = course.summary?.trim() || tr("近期無排定考試或截止日");
+        footInfo.textContent = course.summary?.trim() || (isProject
+          ? (english() ? "No upcoming milestones yet" : "尚未設定專案截止日或里程碑")
+          : tr("近期無排定考試或截止日"));
         footInfo.title = footInfo.textContent;
       }
+      info.append(footInfo);
 
       // Action bar
       const actions = element("div", undefined, "course-card-actions");
@@ -509,19 +681,20 @@
       openWs.href = `/?course=${encodeURIComponent(course.id)}`;
 
       const editBtn = button(
-        english() ? "Edit & schedule" : "編輯與排程",
+        isProject
+          ? (english() ? "Edit project" : "編輯專案與時程")
+          : (english() ? "Edit & schedule" : "編輯與排程"),
         () => openCourseEditor(course),
         "course-card-btn"
       );
 
       actions.append(openWs, editBtn);
-      const info = element("div", undefined, "course-card-info");
-      info.append(metaRow, track, footInfo);
       card.append(head, info, actions);
       frag.append(card);
     }
 
     grid.replaceChildren(frag);
+    requestAnimationFrame(updateCarouselScrollState);
   }
 
   // ============================================================
@@ -592,20 +765,6 @@
       }
     }
 
-    // Gentle inline nudge if courses exist without any start date anchor
-    const notice = $("cal-anchor-notice");
-    if (notice) {
-      const unanchored = coursesData.filter(c => !(c.schedule?.start_date_override || calendarSettings.semester_start_date));
-      if (unanchored.length > 0) {
-        notice.hidden = false;
-        notice.textContent = english()
-          ? `Set a "Semester start date" above (or a custom start date in a course's editor) to place ${unanchored.length} course${unanchored.length > 1 ? "s" : ""} onto the calendar.`
-          : `請在右上方設定「全學期開學基準日」（或在課程編輯器自訂開學日），即可將 ${unanchored.length} 門課程的每週進度自動對映到月行事曆。`;
-      } else {
-        notice.hidden = true;
-        notice.textContent = "";
-      }
-    }
   }
 
   function renderWeekdayHeader() {
@@ -730,6 +889,33 @@
   // ============================================================
   // Rendering: Selected Day Detail Panel
   // ============================================================
+  let activeMilestoneContext = null;
+
+  function setMilestoneNotesEditing(editing) {
+    const viewEl = $("cal-milestone-notes");
+    const inputEl = $("cal-milestone-notes-input");
+    const statusEl = $("cal-milestone-notes-status");
+    const editBtn = $("cal-milestone-edit-notes");
+    const cancelBtn = $("cal-milestone-cancel-notes");
+    const saveBtn = $("cal-milestone-save-notes");
+    const closeBtn = $("cal-milestone-close-btn");
+    if (statusEl) statusEl.textContent = "";
+    if (viewEl) viewEl.hidden = editing;
+    if (inputEl) inputEl.hidden = !editing;
+    if (editBtn) editBtn.hidden = editing || !activeMilestoneContext || activeMilestoneContext.examIndex < 0;
+    if (cancelBtn) cancelBtn.hidden = !editing;
+    if (saveBtn) {
+      saveBtn.hidden = !editing;
+      saveBtn.disabled = false;
+    }
+    if (closeBtn) closeBtn.hidden = editing;
+    if (editing && inputEl) {
+      inputEl.value = activeMilestoneContext?.notes || "";
+      inputEl.focus();
+      inputEl.setSelectionRange(inputEl.value.length, inputEl.value.length);
+    }
+  }
+
   function openMilestoneDetails({ course, exam, date }) {
     const weekLabel = exam.week ? (english() ? `Week ${exam.week}` : `第 ${exam.week} 週`) : "";
     $("cal-milestone-title").textContent = exam.title;
@@ -740,13 +926,9 @@
     $("cal-milestone-type").textContent = calendarTypeLabel(milestoneKind(exam.title) === "exam" ? "exam" : "activity");
     $("cal-milestone-notes").textContent = exam.notes?.trim() || tr("尚未新增備註");
 
-    const overview = $("cal-milestone-overview");
-    overview.hidden = !course.overview_document_id;
-    if (course.overview_document_id) {
-      overview.href = `/?course=${encodeURIComponent(course.id)}&doc=${encodeURIComponent(course.overview_document_id)}`;
-    } else {
-      overview.removeAttribute("href");
-    }
+    const examIndex = Array.isArray(course.exams) ? course.exams.indexOf(exam) : -1;
+    activeMilestoneContext = { courseId: course.id, examIndex, title: exam.title, notes: exam.notes || "" };
+    setMilestoneNotesEditing(false);
     $("calendar-milestone-dialog").showModal();
   }
 
@@ -917,6 +1099,10 @@
         });
         const titleSpan = element("span", evt.title, "cal-detail-title");
         titleRow.append(check, titleSpan);
+        if (evt.source === "smart_schedule") {
+          const smartTag = element("span", english() ? "Smart" : "智慧排程", "cal-smart-badge");
+          titleRow.append(smartTag);
+        }
 
         card.append(head, titleRow);
         if (evt.notes) card.append(element("p", evt.notes, "cal-detail-desc"));
@@ -933,8 +1119,60 @@
   }
 
   // ============================================================
-  // Full Course & Syllabus Editor Dialog
+  // Full Course / Project & Syllabus Editor Dialog
   // ============================================================
+  function setEditorWorkspaceType(type) {
+    editorWorkspaceType = type === "project" ? "project" : "course";
+    const isProj = editorWorkspaceType === "project";
+    if (!isProj && !editorWeekdays.length) {
+      editorWeekdays = [1];
+      renderEditorWeekdays();
+    }
+    for (const btn of document.querySelectorAll(".ce-type-btn")) {
+      btn.setAttribute("aria-pressed", String(btn.dataset.ceType === editorWorkspaceType));
+    }
+    const weeksTab = document.querySelector('.ce-tab[data-ce-tab="weeks"]');
+    const stagesTab = document.querySelector('.ce-tab[data-ce-tab="stages"]');
+    const basicTab = document.querySelector('.ce-tab[data-ce-tab="basic"]');
+    const examsTab = document.querySelector('.ce-tab[data-ce-tab="exams"]');
+    if (weeksTab) weeksTab.hidden = isProj;
+    if (stagesTab) stagesTab.hidden = !isProj;
+    if (basicTab) basicTab.textContent = isProj ? (english() ? "Project Basics" : "專案基本設定") : (english() ? "Basics & Schedule" : "基本與排程");
+    if (examsTab) examsTab.textContent = isProj ? (english() ? "Milestones" : "里程碑與截止日") : (english() ? "Exams & Milestones" : "考試與時程");
+
+    if (!editorCourseId) {
+      if ($("course-editor-title")) {
+        $("course-editor-title").textContent = isProj
+          ? (english() ? "Create new project" : "建立新專案空間")
+          : (english() ? "Create new course" : "手動新增課程");
+      }
+      if ($("course-editor-sub")) {
+        $("course-editor-sub").textContent = isProj
+          ? (english() ? "Set categories, official rules, and milestones" : "設定專案分類、官方規範與里程碑")
+          : (english() ? "Set schedule, color tag, and weekly units" : "設定課程色標、上課星期與每週單元");
+      }
+      if ($("ce-save-btn")) {
+        $("ce-save-btn").textContent = isProj
+          ? (english() ? "Create project" : "建立專案")
+          : (english() ? "Create course" : "建立課程");
+      }
+    } else if ($("ce-delete-course")) {
+      $("ce-delete-course").textContent = isProj
+        ? (english() ? "Remove project plan" : "移除專案規劃")
+        : tr("刪除課程規劃");
+    }
+
+    if ($("ce-weekdays-field")) $("ce-weekdays-field").hidden = isProj;
+    if ($("ce-custom-start-field")) $("ce-custom-start-field").hidden = isProj;
+    if ($("ce-title-label")) $("ce-title-label").textContent = isProj ? tr("專案名稱") : tr("課程名稱");
+    if ($("ce-summary-label")) $("ce-summary-label").textContent = isProj ? tr("專案說明／目標（選填）") : tr("課程簡介（選填）");
+    if ($("ce-color-label")) $("ce-color-label").textContent = isProj ? tr("空間色標") : tr("課程色標");
+    if ($("ce-location-label")) $("ce-location-label").textContent = isProj ? (english() ? "Repository / Link note (optional)" : "備註／專案連結（選填）") : (english() ? "Classroom / time note (optional)" : "教室／時間備註（選填）");
+
+    if (isProj && editorTab === "weeks") setEditorTab("stages");
+    else if (!isProj && editorTab === "stages") setEditorTab("weeks");
+  }
+
   function setEditorTab(tab) {
     editorTab = tab;
     for (const btn of document.querySelectorAll(".ce-tab")) {
@@ -942,13 +1180,61 @@
       btn.setAttribute("aria-selected", String(active));
       btn.tabIndex = active ? 0 : -1;
     }
-    for (const id of ["basic", "weeks", "exams"]) {
+    for (const id of ["basic", "weeks", "stages", "exams"]) {
       const panel = $(`ce-panel-${id}`);
       if (panel) panel.hidden = id !== tab;
     }
     if (tab === "exams") {
       renderEditorExamsList();
+    } else if (tab === "stages") {
+      renderEditorStagesList();
     }
+  }
+
+  function renderEditorStagesList() {
+    const list = $("ce-stages-list");
+    if (!list) return;
+    if (!editorStages.length) {
+      list.replaceChildren(element("p", english() ? "No stage folders yet. Click “+ Add project category” below." : "尚未建立專案分類，點擊下方「＋ 新增專案分類」。", "ce-empty-list"));
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    editorStages.forEach((stage, idx) => {
+      const row = element("div", undefined, "ce-week-row");
+      const topLine = element("div", undefined, "project-stage-edit-row");
+      const nameInput = element("input", undefined, "project-stage-edit-input");
+      nameInput.type = "text";
+      nameInput.maxLength = 80;
+      nameInput.value = stage.name || "";
+      nameInput.placeholder = english() ? "Category folder name" : "分類資料夾名稱";
+      nameInput.addEventListener("input", () => { stage.name = nameInput.value; });
+
+      const offLabel = element("label", undefined, "checkbox-row project-official-toggle");
+      const offCheck = element("input");
+      offCheck.type = "checkbox";
+      offCheck.checked = Boolean(stage.official);
+      offCheck.addEventListener("change", () => { stage.official = offCheck.checked; });
+      offLabel.append(offCheck, element("span", tr("官方規範")));
+
+      const delBtn = button("×", () => {
+        editorStages.splice(idx, 1);
+        renderEditorStagesList();
+      }, "ce-row-remove");
+      delBtn.setAttribute("aria-label", english() ? "Remove category" : "移除分類");
+      topLine.append(nameInput, offLabel, delBtn);
+      row.append(topLine);
+      if (Number(stage.material_count || 0) > 0) {
+        row.append(element(
+          "p",
+          english()
+            ? `${stage.material_count} file(s) inside — deleting moves them safely to the project root.`
+            : `此分類含 ${stage.material_count} 份檔案（刪除分類時會安全退回專案根目錄保存）。`,
+          "ce-week-file-note"
+        ));
+      }
+      frag.append(row);
+    });
+    list.replaceChildren(frag);
   }
 
   function renderEditorColorGrid() {
@@ -1264,12 +1550,14 @@
     window.clearTimeout(deleteConfirmTimer);
     const delBtn = $("ce-delete-course");
     if (delBtn) {
-      delBtn.textContent = tr("刪除課程規劃");
+      delBtn.textContent = editorWorkspaceType === "project"
+        ? (english() ? "Remove project plan" : "移除專案規劃")
+        : tr("刪除課程規劃");
       delBtn.classList.remove("is-armed");
     }
   }
 
-  function openCourseEditor(course = null, initialTab = "basic") {
+  function openCourseEditor(course = null, initialTab = "basic", defaultType = "course") {
     editorCourseId = course ? course.id : null;
     resetDeleteArm();
     $("ce-status").textContent = "";
@@ -1279,8 +1567,12 @@
     const delBtn = $("ce-delete-course");
     const saveBtn = $("ce-save-btn");
 
+    const resolvedType = course ? (isProjectWorkspace(course) ? "project" : "course") : defaultType;
+
     if (course) {
-      dialogTitle.textContent = english() ? "Edit course & schedule" : "編輯課綱與排程";
+      dialogTitle.textContent = resolvedType === "project"
+        ? (english() ? "Edit project & milestones" : "編輯專案與里程碑")
+        : (english() ? "Edit course & schedule" : "編輯課綱與排程");
       dialogSub.textContent = course.course_title;
       delBtn.hidden = false;
       saveBtn.textContent = english() ? "Save changes" : "儲存變更";
@@ -1290,7 +1582,7 @@
       editorColor = course.schedule?.color || "mint";
       editorWeekdays = Array.isArray(course.schedule?.weekdays) && course.schedule.weekdays.length
         ? [...course.schedule.weekdays]
-        : [1];
+        : (resolvedType === "project" ? [] : [1]);
       const hasCustomStart = Boolean(course.schedule?.start_date_override);
       $("ce-use-custom-start").checked = hasCustomStart;
       $("ce-start-date").value = course.schedule?.start_date_override || calendarSettings.semester_start_date || "";
@@ -1309,6 +1601,12 @@
         milestone: w.milestone || "",
         material_count: w.material_count || 0
       }));
+      editorStages = (course.stages || []).map(s => ({
+        id: s.id,
+        name: s.name || "",
+        official: Boolean(s.official),
+        material_count: Number(s.material_count || 0)
+      }));
       editorExams = (course.exams || []).map(e => ({
         title: e.title || "",
         date: e.date || "",
@@ -1316,17 +1614,23 @@
         notes: e.notes || ""
       }));
     } else {
-      dialogTitle.textContent = english() ? "Create new course" : "手動新增課程";
-      dialogSub.textContent = english() ? "Set schedule, color tag, and weekly units" : "設定課程色標、上課星期與每週單元";
+      dialogTitle.textContent = resolvedType === "project"
+        ? (english() ? "Create new project" : "建立新專案空間")
+        : (english() ? "Create new course" : "手動新增課程");
+      dialogSub.textContent = resolvedType === "project"
+        ? (english() ? "Set categories, official rules, and milestones" : "設定專案分類、官方規範與里程碑")
+        : (english() ? "Set schedule, color tag, and weekly units" : "設定課程色標、上課星期與每週單元");
       delBtn.hidden = true;
-      saveBtn.textContent = english() ? "Create course" : "建立課程";
+      saveBtn.textContent = resolvedType === "project"
+        ? (english() ? "Create project" : "建立專案")
+        : (english() ? "Create course" : "建立課程");
 
       $("ce-title").value = "";
       $("ce-summary").value = "";
       const used = new Set(coursesData.map(c => c.schedule?.color));
       const nextColor = palette.find(entry => !used.has(entry.id)) || palette[coursesData.length % palette.length];
       editorColor = nextColor?.id || "mint";
-      editorWeekdays = [1];
+      editorWeekdays = resolvedType === "project" ? [] : [1];
       $("ce-use-custom-start").checked = false;
       $("ce-start-date").value = calendarSettings.semester_start_date || "";
       $("ce-location").value = "";
@@ -1346,6 +1650,17 @@
           material_count: 0
         }
       ];
+      editorStages = english()
+        ? [
+            { name: "00-Official Rules", official: true, material_count: 0 },
+            { name: "01-Data & Formats", official: true, material_count: 0 },
+            { name: "02-Papers & Baseline", official: false, material_count: 0 }
+          ]
+        : [
+            { name: "00-官方規範", official: true, material_count: 0 },
+            { name: "01-資料與格式", official: true, material_count: 0 },
+            { name: "02-論文與 Baseline", official: false, material_count: 0 }
+          ];
       editorExams = [];
     }
 
@@ -1353,7 +1668,9 @@
     renderEditorWeekdays();
     syncEditorStartDateControls();
     renderEditorWeeksList();
+    renderEditorStagesList();
     renderEditorExamsList();
+    setEditorWorkspaceType(resolvedType);
     setEditorTab(initialTab);
     $("course-editor-dialog").showModal();
   }
@@ -1480,8 +1797,48 @@
 
   $("courses-import-syllabus")?.addEventListener("click", () => window.openNewSyllabusImport?.());
   $("courses-empty-import")?.addEventListener("click", () => window.openNewSyllabusImport?.());
-  $("courses-create-btn")?.addEventListener("click", () => openCourseEditor(null, "basic"));
-  $("courses-empty-create")?.addEventListener("click", () => openCourseEditor(null, "basic"));
+  $("courses-create-btn")?.addEventListener("click", () => openCourseEditor(null, "basic", "course"));
+  $("courses-empty-create")?.addEventListener("click", () => openCourseEditor(null, "basic", "course"));
+  $("courses-create-project-btn")?.addEventListener("click", () => openCourseEditor(null, "basic", "project"));
+  $("courses-empty-project")?.addEventListener("click", () => openCourseEditor(null, "basic", "project"));
+
+  for (const filterBtn of document.querySelectorAll(".courses-filter-btn")) {
+    filterBtn.addEventListener("click", () => {
+      activeCourseFilter = filterBtn.dataset.courseFilter || "all";
+      renderCoursesGrid();
+    });
+  }
+
+  const coursesGridEl = $("courses-grid");
+  if (coursesGridEl) {
+    coursesGridEl.addEventListener("scroll", updateCarouselScrollState, { passive: true });
+    coursesGridEl.addEventListener("wheel", event => {
+      const maxScroll = coursesGridEl.scrollWidth - coursesGridEl.clientWidth;
+      if (maxScroll <= 2) return;
+      if (Math.abs(event.deltaY) <= Math.abs(event.deltaX)) return;
+      const rawDelta = event.deltaMode === 1 ? event.deltaY * 32 : event.deltaY;
+      if (!rawDelta) return;
+      const atStart = coursesGridEl.scrollLeft <= 1 && rawDelta < 0;
+      const atEnd = coursesGridEl.scrollLeft >= maxScroll - 1 && rawDelta > 0;
+      if (atStart || atEnd) return;
+      event.preventDefault();
+      coursesGridEl.scrollLeft += rawDelta;
+    }, { passive: false });
+    if (typeof ResizeObserver === "function") {
+      new ResizeObserver(updateCarouselScrollState).observe(coursesGridEl);
+    }
+    window.addEventListener("resize", updateCarouselScrollState);
+  }
+  $("courses-scroll-prev")?.addEventListener("click", () => {
+    const grid = $("courses-grid");
+    if (!grid) return;
+    grid.scrollBy({ left: -Math.max(320, Math.round(grid.clientWidth * 0.72)), behavior: "smooth" });
+  });
+  $("courses-scroll-next")?.addEventListener("click", () => {
+    const grid = $("courses-grid");
+    if (!grid) return;
+    grid.scrollBy({ left: Math.max(320, Math.round(grid.clientWidth * 0.72)), behavior: "smooth" });
+  });
 
   $("cal-prev-month")?.addEventListener("click", () => {
     viewMonth -= 1;
@@ -1500,12 +1857,307 @@
     selectedDate = toLocalIso(today);
     renderCalendar();
   });
+
+  window.openCustomEventWithDraft = async draft => {
+    if (!coursesData.length || (draft?.course_id && !coursesData.some(c => c.id === draft.course_id))) {
+      try { await loadCoursesData(); } catch { /* ignore */ }
+    }
+    if (!inCourses) selectedDate = toLocalIso(new Date());
+    openEventDialog();
+    if (draft?.title) $("cal-evt-title").value = draft.title;
+    if (draft?.course_id) $("cal-evt-course").value = draft.course_id;
+    if (draft?.notes) $("cal-evt-notes").value = draft.notes;
+    if (typeof syncAllCustomSelects === "function") syncAllCustomSelects();
+  };
+
+  // ============================================================
+  // New BIIBO Smart Scheduler Modal (#smart-schedule-dialog)
+  // ============================================================
+  let smartPlanBatchId = "";
+  let smartPlanTasks = [];
+
+  function populateSmartScheduleScopes() {
+    const sel = $("ss-scope");
+    if (!sel) return;
+    const prev = sel.value;
+    const allOpt = new Option(english() ? "All active courses & projects" : "全部課程與專案", "all");
+    allOpt.dataset.dot = "#2d8f74";
+    const opts = coursesData.map(c => {
+      const prefix = isProjectWorkspace(c) ? (english() ? "[Project] " : "[專案] ") : "";
+      const opt = new Option(`${prefix}${c.course_title}`, c.id);
+      opt.dataset.dot = getPalette(c.schedule?.color).accent;
+      return opt;
+    });
+    sel.replaceChildren(allOpt, ...opts);
+    sel.value = prev && [...sel.options].some(o => o.value === prev) ? prev : "all";
+    if (typeof syncAllCustomSelects === "function") syncAllCustomSelects();
+  }
+
+  function syncSmartApplyButton() {
+    const applyBtn = $("ss-apply-btn");
+    if (!applyBtn) return;
+    const selectedCount = smartPlanTasks.filter(t => t.checked).length;
+    applyBtn.disabled = selectedCount === 0;
+    applyBtn.textContent = selectedCount > 0
+      ? (english() ? `Apply ${selectedCount} to calendar` : `一鍵套用 (${selectedCount}) 至月行事曆`)
+      : tr("一鍵套用至月行事曆");
+  }
+
+  function renderSmartSchedulePreview(metaInfo = "") {
+    const wrap = $("ss-preview-wrap");
+    const list = $("ss-preview-list");
+    const meta = $("ss-preview-meta");
+    const selectAll = $("ss-select-all");
+    if (!wrap || !list) return;
+
+    if (!smartPlanTasks.length) {
+      wrap.hidden = true;
+      list.replaceChildren();
+      syncSmartApplyButton();
+      return;
+    }
+
+    wrap.hidden = false;
+    if (meta) meta.textContent = metaInfo;
+    if (selectAll) selectAll.checked = smartPlanTasks.every(t => t.checked);
+
+    const byDate = new Map();
+    for (const t of smartPlanTasks) {
+      if (!byDate.has(t.date)) byDate.set(t.date, []);
+      byDate.get(t.date).push(t);
+    }
+    const sortedDates = [...byDate.keys()].sort();
+    const courseById = new Map(coursesData.map(c => [c.id, c]));
+    const frag = document.createDocumentFragment();
+
+    for (const d of sortedDates) {
+      const group = element("div", undefined, "ss-date-group");
+      const groupHead = element(
+        "div",
+        `${formatDisplayDate(d)} · ${formatDisplayWeekday(d)}`,
+        "ss-date-group-head"
+      );
+      group.append(groupHead);
+
+      for (const task of byDate.get(d)) {
+        const course = task.course_id ? courseById.get(task.course_id) : null;
+        const p = course ? getPalette(course.schedule?.color) : palette[0];
+        const row = element("div", undefined, `ss-task-row${task.checked ? "" : " is-unchecked"}`);
+
+        const check = element("input", undefined, "ss-task-check");
+        check.type = "checkbox";
+        check.checked = Boolean(task.checked);
+        check.addEventListener("change", () => {
+          task.checked = check.checked;
+          row.classList.toggle("is-unchecked", !task.checked);
+          if (selectAll) selectAll.checked = smartPlanTasks.every(t => t.checked);
+          syncSmartApplyButton();
+        });
+
+        const main = element("div", undefined, "ss-task-main");
+        const top = element("div", undefined, "ss-task-top");
+        const badge = element("span", undefined, "ss-task-space");
+        const dot = element("span", undefined, "cal-course-dot");
+        dot.style.backgroundColor = p.accent;
+        badge.append(dot, document.createTextNode(task.course_title || (english() ? "General" : "一般")));
+        const reasonEl = element("span", task.reason, "ss-task-reason");
+        top.append(badge, reasonEl);
+
+        const editLine = element("div", undefined, "ss-task-inputs");
+        const titleIn = element("input", undefined, "ss-task-title-in");
+        titleIn.type = "text";
+        titleIn.maxLength = 120;
+        titleIn.value = task.title;
+        titleIn.setAttribute("aria-label", english() ? "Task title" : "任務標題");
+        titleIn.addEventListener("input", () => { task.title = titleIn.value; });
+
+        const dateIn = element("input", undefined, "ss-task-date-in");
+        dateIn.type = "date";
+        dateIn.value = task.date;
+        dateIn.setAttribute("aria-label", english() ? "Task date" : "任務日期");
+        dateIn.addEventListener("change", () => { task.date = dateIn.value; });
+
+        const timeIn = element("input", undefined, "ss-task-time-in");
+        timeIn.type = "time";
+        timeIn.value = task.time || "";
+        timeIn.setAttribute("aria-label", english() ? "Task time" : "任務時間");
+        timeIn.addEventListener("change", () => { task.time = timeIn.value; });
+
+        editLine.append(titleIn, dateIn, timeIn);
+        main.append(top, editLine);
+        if (task.notes) {
+          main.append(element("p", task.notes, "ss-task-notes"));
+        }
+
+        row.append(check, main);
+        group.append(row);
+      }
+      frag.append(group);
+    }
+
+    list.replaceChildren(frag);
+    syncSmartApplyButton();
+  }
+
+  function syncSmartClearButton() {
+    const btn = $("ss-clear-btn");
+    if (!btn) return;
+    const scope = $("ss-scope")?.value;
+    const count = customEvents.filter(
+      e => e.source === "smart_schedule" && (!scope || scope === "all" || e.course_id === scope)
+    ).length;
+    btn.hidden = count === 0;
+    btn.disabled = count === 0;
+    btn.textContent = count > 0
+      ? (english() ? `Clear smart tasks (${count})` : `清除已套用智慧排程 (${count})`)
+      : tr("清除已套用智慧排程");
+  }
+
+  function openSmartScheduleDialog(initialDate = "") {
+    if (!$("smart-schedule-dialog")) return;
+    populateSmartScheduleScopes();
+    $("ss-start-date").value = isValidIso(initialDate) ? initialDate : toLocalIso(new Date());
+    $("ss-status").textContent = "";
+    smartPlanBatchId = "";
+    smartPlanTasks = [];
+    renderSmartSchedulePreview();
+    syncSmartClearButton();
+    $("smart-schedule-dialog").showModal();
+  }
+
+  $("cal-toolbar-smart-btn")?.addEventListener("click", () => openSmartScheduleDialog(toLocalIso(new Date())));
+  $("ss-scope")?.addEventListener("change", syncSmartClearButton);
+  $("ss-time-clear")?.addEventListener("click", () => {
+    if ($("ss-preferred-time")) $("ss-preferred-time").value = "";
+  });
+  $("ss-select-all")?.addEventListener("change", () => {
+    const checked = $("ss-select-all").checked;
+    for (const t of smartPlanTasks) t.checked = checked;
+    renderSmartSchedulePreview($("ss-preview-meta")?.textContent || "");
+  });
+
+  $("ss-generate-btn")?.addEventListener("click", async () => {
+    const btn = $("ss-generate-btn");
+    const status = $("ss-status");
+    const startDate = $("ss-start-date").value.trim() || toLocalIso(new Date());
+    btn.disabled = true;
+    status.textContent = english() ? "Generating smart schedule…" : "BIIBO 正在分析截止日、課程缺口與專案進度…";
+    try {
+      const res = await post("/api/schedule/plan", {
+        scope: $("ss-scope").value || "all",
+        start_date: startDate,
+        horizon_days: Number($("ss-horizon").value || 14),
+        daily_limit: Number($("ss-daily-limit").value || 2),
+        preferred_time: $("ss-preferred-time").value.trim(),
+        goals: {
+          deadlines: $("ss-goal-deadlines").checked,
+          material_gaps: $("ss-goal-gaps").checked,
+          project_progress: $("ss-goal-projects").checked,
+          quiz_weaknesses: $("ss-goal-weaknesses").checked
+        },
+        use_ai: $("ss-use-ai").checked
+      });
+      smartPlanBatchId = res.batch_id || "";
+      smartPlanTasks = (res.tasks || []).map(t => ({ ...t, checked: true }));
+      if (!smartPlanTasks.length) {
+        status.textContent = english()
+          ? "No pending milestones, gaps, or project tasks found in this window."
+          : "這段時間內沒有待安排的截止日、缺漏講義或專案待辦（或皆已存在於行事曆中）。";
+        renderSmartSchedulePreview();
+      } else {
+        const modeLabel = res.planned_by === "ai"
+          ? (english() ? "AI-refined" : "AI 細化規劃")
+          : (english() ? "Rule-based planner" : "規則引擎規劃");
+        const metaText = english()
+          ? `${smartPlanTasks.length} tasks · ${res.start_date} ~ ${res.end_date} · ${modeLabel}`
+          : `共 ${smartPlanTasks.length} 項建議任務 · ${res.start_date} ～ ${res.end_date} · ${modeLabel}`;
+        status.textContent = res.ai_note || "";
+        renderSmartSchedulePreview(metaText);
+      }
+    } catch (error) {
+      status.textContent = friendlyError(error);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  $("ss-apply-btn")?.addEventListener("click", async () => {
+    const selected = smartPlanTasks.filter(t => t.checked && (t.title || "").trim());
+    if (!selected.length) return;
+    const applyBtn = $("ss-apply-btn");
+    const status = $("ss-status");
+    applyBtn.disabled = true;
+    status.textContent = english() ? "Applying to calendar…" : "正在批次寫入月行事曆…";
+    try {
+      const res = await post("/api/schedule/apply", {
+        batch_id: smartPlanBatchId,
+        replace_existing_smart: $("ss-replace-existing").checked,
+        tasks: selected.map(t => ({
+          title: t.title.trim(),
+          date: t.date,
+          time: t.time || "",
+          category: t.category || "todo",
+          course_id: t.course_id || null,
+          notes: t.notes || ""
+        }))
+      });
+      const firstDate = selected[0]?.date;
+      if (isValidIso(firstDate)) {
+        selectedDate = firstDate;
+        const dt = parseUtcDate(firstDate);
+        viewYear = dt.getUTCFullYear();
+        viewMonth = dt.getUTCMonth();
+      }
+      $("smart-schedule-dialog").close();
+      await loadCoursesData();
+      syncSmartClearButton();
+      window.showBiiboToast?.(
+        english() ? "Smart schedule applied" : "已套用智慧排程至月行事曆",
+        english() ? `Added ${res.applied_count} task(s)` : `已新增 ${res.applied_count} 筆排程任務`
+      );
+    } catch (error) {
+      status.textContent = friendlyError(error);
+      syncSmartApplyButton();
+    }
+  });
+
+  $("ss-clear-btn")?.addEventListener("click", async () => {
+    const btn = $("ss-clear-btn");
+    const status = $("ss-status");
+    btn.disabled = true;
+    try {
+      const scope = $("ss-scope")?.value;
+      const qs = scope && scope !== "all" ? `?course_id=${encodeURIComponent(scope)}` : "";
+      const res = await parseJson(await api(`/api/schedule/smart${qs}`, { method: "DELETE" }), "/api/schedule/smart");
+      await loadCoursesData();
+      syncSmartClearButton();
+      status.textContent = english()
+        ? `Cleared ${res.deleted_count} smart-scheduled event(s).`
+        : `已清除 ${res.deleted_count} 筆智慧排程事件（手動事件已保留）。`;
+    } catch (error) {
+      status.textContent = friendlyError(error);
+    } finally {
+      syncSmartClearButton();
+    }
+  });
+
   $("cal-add-event-btn")?.addEventListener("click", () => openEventDialog(null));
 
-  // Course Editor modal interactions
+  // Course / Project Editor modal interactions
+  for (const typeBtn of document.querySelectorAll(".ce-type-btn")) {
+    typeBtn.addEventListener("click", () => {
+      const nextType = typeBtn.dataset.ceType;
+      setEditorWorkspaceType(nextType);
+    });
+  }
   for (const tabBtn of document.querySelectorAll(".ce-tab")) {
     tabBtn.addEventListener("click", () => setEditorTab(tabBtn.dataset.ceTab));
   }
+  $("ce-add-stage")?.addEventListener("click", () => {
+    editorStages.push({ name: "", official: false, material_count: 0 });
+    renderEditorStagesList();
+    $("ce-stages-list")?.querySelector(".project-stage-edit-input:last-of-type")?.focus();
+  });
   $("ce-use-custom-start")?.addEventListener("change", syncEditorStartDateControls);
   const activateCustomStart = () => {
     const toggle = $("ce-use-custom-start");
@@ -1580,48 +2232,66 @@
     const status = $("ce-status");
     const saveBtn = $("ce-save-btn");
     const title = $("ce-title").value.trim();
+    const isProj = editorWorkspaceType === "project";
     if (!title) {
       setEditorTab("basic");
-      status.textContent = english() ? "Please enter a course name." : "請輸入課程名稱。";
+      status.textContent = isProj
+        ? (english() ? "Please enter a project name." : "請輸入專案名稱。")
+        : (english() ? "Please enter a course name." : "請輸入課程名稱。");
       $("ce-title").focus();
       return;
     }
 
-    const useCustomStart = $("ce-use-custom-start").checked;
+    const useCustomStart = !isProj && $("ce-use-custom-start").checked;
     const startVal = useCustomStart ? ($("ce-start-date").value.trim() || null) : null;
     const payload = {
+      workspace_type: editorWorkspaceType,
       course_title: title,
       summary: $("ce-summary").value.trim(),
       schedule: {
         color: editorColor,
-        weekdays: editorWeekdays,
+        weekdays: isProj ? [] : editorWeekdays,
         start_date_override: startVal,
         location: $("ce-location").value.trim(),
         manual_override: true
       },
-      weeks: editorWeeks
-        .filter(w => (w.title || "").trim())
-        .map(w => ({
-          week_number: Number(w.week_number) || 1,
-          label: (w.label || `Week ${w.week_number}`).trim(),
-          title: w.title.trim(),
-          week_type: w.week_type || "lecture",
-          folder_id: w.folder_id || null,
-          topics: w.topics || [],
-          objectives: w.objectives || [],
-          milestone: (w.milestone || "").trim() || null
-        })),
+      weeks: isProj
+        ? []
+        : editorWeeks
+            .filter(w => (w.title || "").trim())
+            .map(w => ({
+              week_number: Number(w.week_number) || 1,
+              label: (w.label || `Week ${w.week_number}`).trim(),
+              title: w.title.trim(),
+              week_type: w.week_type || "lecture",
+              folder_id: w.folder_id || null,
+              topics: w.topics || [],
+              objectives: w.objectives || [],
+              milestone: (w.milestone || "").trim() || null
+            })),
+      ...(isProj
+        ? {
+            stages: editorStages
+              .filter(s => (s.name || "").trim())
+              .map(s => ({
+                ...(s.id ? { id: s.id } : {}),
+                name: s.name.trim(),
+                official: Boolean(s.official)
+              })),
+            sync_stages: true
+          }
+        : {}),
       exams: editorExams
         .filter(e => (e.title || "").trim())
         .map(e => ({
           title: e.title.trim(),
           date: (e.date || "").trim(),
-          week: e.week ? Number(e.week) : null,
+          week: isProj ? null : (e.week ? Number(e.week) : null),
           notes: (e.notes || "").trim()
         }))
     };
 
-    if (!payload.weeks.length) {
+    if (!isProj && !payload.weeks.length) {
       setEditorTab("weeks");
       status.textContent = english() ? "Please keep at least one weekly unit with a title." : "請至少保留一個填寫標題的週次單元。";
       return;
@@ -1713,12 +2383,57 @@
       viewYear = dt.getUTCFullYear();
       viewMonth = dt.getUTCMonth();
       $("calendar-event-dialog").close();
-      await loadCoursesData();
+      if (inCourses) {
+        await loadCoursesData();
+      } else {
+        window.showBiiboToast?.(tr("已新增複習事件"), `${title} · ${date}`);
+      }
     } catch (error) {
       status.textContent = friendlyError(error);
     } finally {
       saveBtn.disabled = false;
     }
+  });
+
+  $("cal-milestone-edit-notes")?.addEventListener("click", () => {
+    if (!activeMilestoneContext || activeMilestoneContext.examIndex < 0) return;
+    setMilestoneNotesEditing(true);
+  });
+  $("cal-milestone-cancel-notes")?.addEventListener("click", () => {
+    setMilestoneNotesEditing(false);
+  });
+  $("cal-milestone-save-notes")?.addEventListener("click", async () => {
+    if (!activeMilestoneContext || activeMilestoneContext.examIndex < 0) return;
+    const saveBtn = $("cal-milestone-save-notes");
+    const statusEl = $("cal-milestone-notes-status");
+    const notes = $("cal-milestone-notes-input")?.value ?? "";
+    saveBtn.disabled = true;
+    if (statusEl) statusEl.textContent = english() ? "Saving…" : "儲存中…";
+    try {
+      const res = await parseJson(
+        await api(
+          `/api/courses/${encodeURIComponent(activeMilestoneContext.courseId)}/milestones/${activeMilestoneContext.examIndex}`,
+          { method: "PATCH", ...json({ notes }) }
+        ),
+        "milestone-notes"
+      );
+      const savedNotes = res.milestone?.notes || "";
+      activeMilestoneContext.notes = savedNotes;
+      const idx = coursesData.findIndex(c => c.id === activeMilestoneContext.courseId);
+      if (idx >= 0 && res.plan) coursesData[idx] = res.plan;
+      $("cal-milestone-notes").textContent = savedNotes.trim() || tr("尚未新增備註");
+      setMilestoneNotesEditing(false);
+      renderCoursesGrid();
+      renderCalendar();
+      window.showBiiboToast?.(tr("已更新備註"), activeMilestoneContext.title);
+    } catch (error) {
+      if (statusEl) statusEl.textContent = friendlyError(error);
+    } finally {
+      saveBtn.disabled = false;
+    }
+  });
+  $("calendar-milestone-dialog")?.addEventListener("close", () => {
+    setMilestoneNotesEditing(false);
   });
 
   $("cal-evt-delete")?.addEventListener("click", async () => {
@@ -1731,7 +2446,7 @@
         `/api/calendar/events/${editingEventId}`
       );
       $("calendar-event-dialog").close();
-      await loadCoursesData();
+      if (inCourses) await loadCoursesData();
     } catch (error) {
       $("cal-evt-status").textContent = friendlyError(error);
     } finally {
@@ -1755,7 +2470,18 @@
       a.removeAttribute("aria-current");
     }
 
-    loadCoursesData().catch(report);
+    loadCoursesData().then(() => {
+      const editId = new URLSearchParams(location.search).get("edit");
+      if (editId) {
+        const target = coursesData.find(c => c.id === editId);
+        if (target) openCourseEditor(target);
+        try {
+          const cleanUrl = new URL(location.href);
+          cleanUrl.searchParams.delete("edit");
+          history.replaceState(history.state, "", cleanUrl.pathname + cleanUrl.search + cleanUrl.hash);
+        } catch { /* ignore */ }
+      }
+    }).catch(report);
 
     document.addEventListener("aita-language", () => {
       renderCoursesGrid();
@@ -1765,7 +2491,14 @@
         renderEditorWeekdays();
         syncEditorStartDateControls();
         renderEditorWeeksList();
+        renderEditorStagesList();
         renderEditorExamsList();
+        setEditorWorkspaceType(editorWorkspaceType);
+      }
+      if ($("smart-schedule-dialog")?.open) {
+        populateSmartScheduleScopes();
+        renderSmartSchedulePreview($("ss-preview-meta")?.textContent || "");
+        syncSmartClearButton();
       }
     });
   }

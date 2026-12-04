@@ -17,6 +17,7 @@ interface VectorManifestEntry {
 interface VectorManifest {
   schema: 'biibo-vectors-v1';
   saved_at: string;
+  bin_sha256?: string;
   entries: VectorManifestEntry[];
 }
 
@@ -158,6 +159,7 @@ function buildBinaryPayload(): { manifest: VectorManifest; binBuffer: Buffer } {
   const manifest: VectorManifest = {
     schema: 'biibo-vectors-v1',
     saved_at: new Date().toISOString(),
+    bin_sha256: createHash('sha256').update(binBuffer).digest('hex'),
     entries,
   };
   return { manifest, binBuffer };
@@ -175,7 +177,7 @@ export function saveVectorCacheNow(dataDir?: string): void {
   const tmpBin = `${binFile}.${stamp}`;
   const tmpManifest = `${manifestFile}.${stamp}`;
 
-  // Write binary payload first, then manifest, so a crash never leaves manifest referencing missing bytes.
+  // A checksum detects interrupted writes between the binary and manifest replacements.
   fs.writeFileSync(tmpBin, binBuffer);
   fs.renameSync(tmpBin, binFile);
   fs.writeFileSync(tmpManifest, JSON.stringify(manifest), 'utf-8');
@@ -239,6 +241,11 @@ export function loadVectorCache(dataDir?: string): number {
       return 0;
     }
     const bin = fs.readFileSync(binFile);
+    if (manifest.bin_sha256 !== undefined &&
+        (typeof manifest.bin_sha256 !== 'string' || createHash('sha256').update(bin).digest('hex') !== manifest.bin_sha256)) {
+      console.warn('[vectors] Vector cache checksum mismatch; embeddings will rebuild on demand.');
+      return 0;
+    }
     let loaded = 0;
 
     for (const entry of manifest.entries) {

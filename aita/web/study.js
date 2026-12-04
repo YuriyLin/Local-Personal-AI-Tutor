@@ -11,7 +11,10 @@
   const startupCourseParam = startupParams.get("course") || "";
   let pendingPreviewWeek = Number(startupParams.get("previewWeek") || 0) || 0;
   let pendingUploadWeek = Number(startupParams.get("uploadWeek") || 0) || 0;
+  let pendingImportAction = startupParams.get("import") === "1";
+  let pendingNewProject = startupParams.get("newProject") === "1";
   let selectedCourse = startupCourseParam || readLocal("biibo-active-course", "");
+  window.getActiveCoursePlan = () => coursePlan;
   let courseRequest = 0;
   let syllabusTarget = null;
   let syllabusOpenState = readLocal("biibo-syllabus-open", true);
@@ -22,6 +25,7 @@
   let syllabusPreviewUrl = "";
   let syllabusRequest = 0;
   let syllabusStageTimer = 0;
+  let syllabusTextFallbackMode = false;
 
   let draftScope = "page";
   let draftViewMode = "rendered";
@@ -33,16 +37,18 @@
     docName: "",
     scope: "page",
     count: 3,
+    tab: "setup",
     questions: [],
+    sessionId: "",
     index: 0,
     answers: [],
     hintsShown: [],
     paused: false,
-    busy: false,
-    autoCloseTimer: 0,
-    autoCloseInterval: 0,
-    autoCloseRemaining: 0
+    generatingDocId: "",
+    submittingSessionId: "",
+    result: null
   };
+  let quizGenSeq = 0;
 
   // ============================================================
   // Helpers
@@ -124,9 +130,38 @@
     }
   }
 
+  function hideSyllabusOcrFallback() {
+    syllabusTextFallbackMode = false;
+    const box = $("syllabus-ocr-fallback");
+    const msg = $("syllabus-ocr-fallback-msg");
+    if (box) box.hidden = true;
+    if (msg) msg.textContent = "";
+    $("syllabus-text")?.classList.remove("is-fallback-highlight");
+  }
+
+  function showSyllabusOcrFallback(mineruUrlText, reason = "mineru") {
+    const box = $("syllabus-ocr-fallback");
+    const msg = $("syllabus-ocr-fallback-msg");
+    const endpoint = mineruUrlText || state.effectiveMineruUrl || "http://127.0.0.1:8000";
+    if (msg) {
+      if (reason === "pdf") {
+        msg.textContent = english()
+          ? `This PDF has no extractable text (scanned PDFs need local MinerU at ${endpoint}). Paste plain-text syllabus below to continue, or adjust MinerU in Settings.`
+          : `這份 PDF 無法擷取純文字（掃描檔需本機 MinerU：${endpoint}）。你可直接改用純文字繼續，或前往設定 MinerU。`;
+      } else {
+        msg.textContent = english()
+          ? `Local MinerU (${endpoint}) is not running or unreachable for image OCR. You can paste the syllabus text below to continue, or configure MinerU in Settings.`
+          : `目前未偵測到或無法連線本機 MinerU（${endpoint}），無法執行圖片 OCR。建議直接於下方貼上純文字課綱繼續，或前往設定 MinerU。`;
+      }
+    }
+    if (box) box.hidden = false;
+    $("syllabus-text")?.classList.add("is-fallback-highlight");
+  }
+
   function clearSyllabusImagePreview(clearFileInput = false) {
     revokeSyllabusPreviewUrl();
     pastedSyllabusImage = null;
+    hideSyllabusOcrFallback();
     if (clearFileInput && $("syllabus-file")) {
       $("syllabus-file").value = "";
     }
@@ -139,6 +174,7 @@
 
   function showSyllabusImagePreview(file, sourceKind) {
     revokeSyllabusPreviewUrl();
+    hideSyllabusOcrFallback();
     syllabusPreviewUrl = URL.createObjectURL(file);
     const wrap = $("syllabus-image-preview");
     const img = $("syllabus-preview-img");
@@ -153,8 +189,8 @@
     if (metaEl) {
       const size = formatByteSize(file.size);
       metaEl.textContent = english()
-        ? `${size ? `${size} · ` : ""}Ready for BIIBO to read`
-        : `${size ? `${size} · ` : ""}已就緒，將由 BIIBO 讀取圖片內容`;
+        ? `${size ? `${size} · ` : ""}Uses local MinerU OCR (or paste plain text below if MinerU is offline)`
+        : `${size ? `${size} · ` : ""}圖片將以本機 MinerU OCR 辨識（未啟用時可改貼純文字）`;
     }
     if (wrap) wrap.hidden = false;
   }
@@ -263,18 +299,274 @@
     }
   }
 
+  function nextProjectMilestone(plan) {
+    const nowDt = new Date();
+    const pad = n => String(n).padStart(2, "0");
+    const today = `${nowDt.getFullYear()}-${pad(nowDt.getMonth() + 1)}-${pad(nowDt.getDate())}`;
+    const items = [];
+    for (const ex of plan?.exams || []) {
+      const raw = String(ex.date || ex.title || "").normalize("NFKC");
+      const m = raw.match(/\b(20\d{2})[-/.](\d{1,2})[-/.](\d{1,2})\b/);
+      const zh = !m ? raw.match(/(20\d{2})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日?/) : null;
+      let iso = "";
+      if (m) {
+        iso = `${m[1]}-${m[2].padStart(2, "0")}-${m[3].padStart(2, "0")}`;
+      } else if (zh) {
+        iso = `${zh[1]}-${zh[2].padStart(2, "0")}-${zh[3].padStart(2, "0")}`;
+      } else {
+        const md = String(ex.date || "").normalize("NFKC").match(/(\d{1,2})[./-](\d{1,2})/);
+        const zhShort = !md ? String(ex.date || "").normalize("NFKC").match(/(\d{1,2})\s*月\s*(\d{1,2})\s*日?/) : null;
+        if (md) {
+          const y = nowDt.getFullYear();
+          iso = `${y}-${md[1].padStart(2, "0")}-${md[2].padStart(2, "0")}`;
+        } else if (zhShort) {
+          const y = nowDt.getFullYear();
+          iso = `${y}-${zhShort[1].padStart(2, "0")}-${zhShort[2].padStart(2, "0")}`;
+        }
+      }
+      if (!iso) continue;
+      const t1 = Date.parse(`${today}T00:00:00Z`);
+      const t2 = Date.parse(`${iso}T00:00:00Z`);
+      if (Number.isNaN(t2)) continue;
+      const days = Math.round((t2 - t1) / 86_400_000);
+      if (days >= 0) items.push({ title: ex.title, date: iso, days });
+    }
+    items.sort((a, b) => a.date.localeCompare(b.date));
+    return items[0] || null;
+  }
+
+  function attachWorkspaceSummaryMenu(summary, titleEl, plan) {
+    if (!summary || !titleEl || !plan) return;
+    const isProject = plan.workspace_type === "project";
+    titleEl.tabIndex = 0;
+    titleEl.setAttribute("aria-haspopup", "menu");
+    const openMenu = point => {
+      closeKindAddMenu();
+      const menu = element("div", undefined, "kind-add-menu");
+      menu.setAttribute("role", "menu");
+      menu.setAttribute("aria-label", plan.course_title);
+      const rename = button(tr(isProject ? "重新命名專案" : "重新命名課程"), () => {
+        closeKindAddMenu();
+        if ($("edit-course-title")) {
+          $("edit-course-title").textContent = tr(isProject ? "重新命名專案" : "重新命名課程");
+        }
+        if ($("edit-course-label")) {
+          $("edit-course-label").textContent = tr(isProject ? "專案名稱" : "課程名稱");
+        }
+        $("edit-course-name").value = plan.course_title;
+        $("edit-course-status").textContent = "";
+        $("edit-course-dialog").showModal();
+        $("edit-course-name").select();
+      }, "kind-add-option");
+      rename.setAttribute("role", "menuitem");
+      menu.append(rename);
+
+      if (plan.id) {
+        const sep = element("div", undefined, "menu-separator");
+        sep.setAttribute("role", "separator");
+        const remove = button(tr(isProject ? "刪除專案" : "刪除課程"), async () => {
+          closeKindAddMenu();
+          const confirmed = await window.biiboConfirm?.({
+            title: tr(isProject ? "移除專案規劃？" : "移除課程規劃？"),
+            message: isProject
+              ? (english()
+                  ? `This will remove the project workspace “${plan.course_title}”. Uploaded materials, notes, and folders will be kept.`
+                  : `將移除「${plan.course_title}」的專案規劃，已上傳的教材、筆記與資料夾皆會完整保留。`)
+              : (english()
+                  ? `This will remove the course plan for “${plan.course_title}”. Uploaded materials, notes, and folders will be kept.`
+                  : `將移除「${plan.course_title}」的規劃，已上傳的教材、筆記與資料夾皆會完整保留。`),
+            confirmLabel: tr("確定移除"),
+            cancelLabel: tr("取消"),
+            tone: "danger"
+          });
+          if (!confirmed) return;
+          try {
+            const endpoint = `/api/courses/${encodeURIComponent(plan.id)}`;
+            await parseJson(await api(endpoint, { method: "DELETE" }), endpoint);
+            hideWeekPreviewBanner();
+            selectedCourse = "";
+            await refreshDocuments();
+            await refreshCoursePlan();
+            if (typeof window.refreshCoursesView === "function") await window.refreshCoursesView();
+            showBiiboToast(tr(isProject ? "已移除專案規劃" : "已移除課程規劃"), plan.course_title);
+          } catch (error) {
+            report(error);
+          }
+        }, "kind-add-option is-danger");
+        remove.setAttribute("role", "menuitem");
+        menu.append(sep, remove);
+      }
+      positionLibraryMenu(menu, titleEl, point);
+    };
+    summary.addEventListener("contextmenu", event => {
+      event.preventDefault();
+      openMenu({ x: event.clientX, y: event.clientY });
+    });
+    titleEl.addEventListener("keydown", event => {
+      if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
+        event.preventDefault();
+        openMenu();
+      }
+    });
+  }
+
+  function renderProjectOverviewCard(panel, content) {
+    panel.hidden = false;
+    const stages = Array.isArray(coursePlan.stages) ? coursePlan.stages : [];
+    const totalFiles = Number(coursePlan.total_materials_count ?? 0);
+    const metaText = english()
+      ? `Project · ${stages.length} categories · ${totalFiles} files`
+      : `專案 · ${stages.length} 個分類 · ${totalFiles} 份資料`;
+
+    const details = element("details", undefined, "syllabus-card-shell is-project");
+    details.open = Boolean(syllabusOpenState);
+    details.addEventListener("toggle", () => {
+      syllabusOpenState = details.open;
+      try { saveLocal("biibo-syllabus-open", syllabusOpenState); } catch { /* ignore */ }
+    });
+
+    const summary = element("summary", undefined, "syllabus-summary");
+    const chevron = element("span", undefined, "kind-chevron");
+    chevron.setAttribute("aria-hidden", "true");
+    const titleWrap = element("span", undefined, "syllabus-summary-text");
+    const stats = element("span", undefined, "syllabus-meta-row");
+    const actions = element("span", undefined, "syllabus-header-actions");
+
+    const editLink = element("a", tr("編輯"), "syllabus-header-action");
+    editLink.href = `/courses?edit=${encodeURIComponent(coursePlan.id)}`;
+    editLink.addEventListener("click", event => event.stopPropagation());
+    actions.append(editLink);
+
+    if (coursePlan.root_folder_id) {
+      const importBtn = element("button", tr("匯入"), "syllabus-header-action");
+      importBtn.type = "button";
+      importBtn.addEventListener("click", event => {
+        event.preventDefault();
+        event.stopPropagation();
+        window.openImportDialog?.("course", coursePlan.root_folder_id);
+      });
+      actions.append(importBtn);
+    }
+
+    stats.append(element("span", metaText, "syllabus-course-meta"), actions);
+    const projectTitleEl = element("span", coursePlan.course_title, "syllabus-course-title");
+    titleWrap.append(projectTitleEl, stats);
+    attachWorkspaceSummaryMenu(summary, projectTitleEl, coursePlan);
+    summary.append(chevron, titleWrap);
+
+    const body = element("div", undefined, "syllabus-body");
+
+    const topRow = element("div", undefined, "syllabus-toolbar");
+    const overviewBtn = button(
+      `📄 ${tr("專案總覽")}`,
+      async () => {
+        if (coursePlan.overview_document_id) {
+          await openDocument(coursePlan.overview_document_id);
+          return;
+        }
+        overviewBtn.disabled = true;
+        try {
+          const res = await post(`/api/courses/${encodeURIComponent(coursePlan.id)}/overview`, {});
+          if (res.plan) coursePlan = res.plan;
+          await refreshDocuments();
+          if (res.document_id) await openDocument(res.document_id);
+        } finally {
+          overviewBtn.disabled = false;
+        }
+      },
+      "syllabus-link-btn"
+    );
+    topRow.append(overviewBtn);
+    const milestoneBtn = button(
+      `＋ ${tr("新增里程碑")}`,
+      () => openProjectMilestoneDialog(),
+      "syllabus-link-btn"
+    );
+    topRow.append(milestoneBtn);
+    if (stages.length) {
+      const autoBtn = button(
+        tr(archivePending ? "歸檔中…" : "自動歸類"),
+        () => autoArchive(),
+        "syllabus-link-btn"
+      );
+      autoBtn.id = "syllabus-archive";
+      autoBtn.disabled = archivePending;
+      topRow.append(autoBtn);
+    }
+    body.append(topRow);
+
+    const list = element("ul", undefined, "project-stage-list");
+    if (!stages.length) {
+      const emptyLi = element("li", english() ? "No stage folders yet." : "尚未建立分類資料夾", "project-stage-empty");
+      list.append(emptyLi);
+    } else {
+      for (const stage of stages) {
+        const li = element("li", undefined, "project-stage-item");
+        const btn = element("button", undefined, "project-stage-row");
+        btn.type = "button";
+        const nameEl = element("span", stage.name, "project-stage-name");
+        const badgeEl = element(
+          "span",
+          stage.official ? tr("官方規範") : tr("參考"),
+          `project-stage-badge${stage.official ? " is-official" : ""}`
+        );
+        const countEl = element(
+          "span",
+          english() ? `${stage.material_count}` : `${stage.material_count} 份`,
+          "project-stage-count"
+        );
+        btn.append(nameEl, badgeEl, countEl);
+        btn.addEventListener("click", () => {
+          window.expandCourseFolder?.(stage.id);
+        });
+        li.append(btn);
+        list.append(li);
+      }
+    }
+    body.append(list);
+
+    const upcoming = nextProjectMilestone(coursePlan);
+    if (upcoming) {
+      const shortDate = upcoming.date.slice(5).replace("-", "/");
+      const remain = upcoming.days === 0
+        ? (english() ? "Today" : "今天截止")
+        : (english() ? `${upcoming.days}d left` : `剩 ${upcoming.days} 天`);
+      const msRow = element(
+        "div",
+        english()
+          ? `⏱ Next due: ${shortDate} ${upcoming.title} (${remain})`
+          : `⏱ 近期截止：${shortDate} ${upcoming.title}（${remain}）`,
+        "project-upcoming-milestone"
+      );
+      body.append(msRow);
+    }
+
+    details.append(summary, body);
+    const feedback = element("p", archiveStatus, "syllabus-archive-status");
+    feedback.setAttribute("role", "status");
+    feedback.hidden = !archiveStatus;
+    content.replaceChildren(details, feedback);
+  }
+
   function renderSyllabusPanel() {
     const panel = $("syllabus-panel");
     const content = $("syllabus-content");
+    const controls = $("syllabus-course-controls");
+    if (controls) controls.hidden = !courses.length;
+    window.syncWorkspaceLabels?.();
     if (!panel) return;
-    if (!coursePlan || !Array.isArray(coursePlan.weeks) || !coursePlan.weeks.length) {
+    if (!coursePlan) {
       panel.hidden = true;
       content.replaceChildren();
       return;
     }
 
+    if (coursePlan.workspace_type === "project" || !Array.isArray(coursePlan.weeks) || !coursePlan.weeks.length) {
+      renderProjectOverviewCard(panel, content);
+      return;
+    }
+
     panel.hidden = false;
-    $("syllabus-course-controls").hidden = !coursePlan.id;
     const materialWeeks = coursePlan.weeks.filter(w => w.requires_material !== false);
     const gapCount = materialWeeks.filter(w => w.has_gap).length;
     const readyCount = materialWeeks.length - gapCount;
@@ -317,38 +609,9 @@
       actions.append(update);
     }
     stats.append(element("span", metaText, "syllabus-course-meta"), actions);
-    titleWrap.append(
-      element("span", coursePlan.course_title, "syllabus-course-title"),
-      stats
-    );
-    const courseTitle = titleWrap.querySelector(".syllabus-course-title");
-    courseTitle.tabIndex = 0;
-    courseTitle.setAttribute("aria-haspopup", "menu");
-    const courseMenu = point => {
-      closeKindAddMenu();
-      const menu = element("div", undefined, "kind-add-menu");
-      menu.setAttribute("role", "menu");
-      const rename = button(tr("重新命名課程"), () => {
-        closeKindAddMenu();
-        $("edit-course-name").value = coursePlan.course_title;
-        $("edit-course-status").textContent = "";
-        $("edit-course-dialog").showModal();
-        $("edit-course-name").select();
-      }, "kind-add-option");
-      rename.setAttribute("role", "menuitem");
-      menu.append(rename);
-      positionLibraryMenu(menu, courseTitle, point);
-    };
-    courseTitle.addEventListener("contextmenu", event => {
-      event.preventDefault();
-      courseMenu({ x: event.clientX, y: event.clientY });
-    });
-    courseTitle.addEventListener("keydown", event => {
-      if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
-        event.preventDefault();
-        courseMenu();
-      }
-    });
+    const courseTitle = element("span", coursePlan.course_title, "syllabus-course-title");
+    titleWrap.append(courseTitle, stats);
+    attachWorkspaceSummaryMenu(summary, courseTitle, coursePlan);
     summary.append(chevron, titleWrap);
 
     const body = element("div", undefined, "syllabus-body");
@@ -630,7 +893,7 @@
       if (status) status.textContent = "";
     } catch (error) {
       if (status) status.textContent = "";
-      report(error, "目前尚未連線到本機 Ollama 服務，請確認 Ollama 已啟動後再試。");
+      report(error, "無法產生預習內容，請檢查所選模型及課程資料後再試。");
     } finally {
       if (btn) btn.disabled = false;
     }
@@ -670,8 +933,10 @@
 
   async function refreshCoursePlan() {
     const seq = ++courseRequest;
-    const data = await get(`/api/syllabus/plan?course_id=${encodeURIComponent(selectedCourse)}`);
+    const requestedCourse = selectedCourse;
+    const data = await get(`/api/syllabus/plan?course_id=${encodeURIComponent(requestedCourse)}`);
     if (seq !== courseRequest) return;
+    if (selectedCourse !== requestedCourse) return refreshCoursePlan();
     coursePlanningReady = Array.isArray(data.courses);
     courses = data.courses || [];
     coursePlan = data.plan;
@@ -683,6 +948,26 @@
       picker.value = selectedCourse;
     }
     renderSyllabusPanel();
+    if (typeof renderMaterials === "function") renderMaterials();
+
+    if (location.pathname !== "/courses" && pendingNewProject) {
+      pendingNewProject = false;
+      try {
+        const cleanUrl = new URL(location.href);
+        cleanUrl.searchParams.delete("newProject");
+        history.replaceState(history.state, "", cleanUrl.pathname + cleanUrl.search + cleanUrl.hash);
+      } catch { /* ignore */ }
+      window.openNewProjectModal?.();
+    } else if (location.pathname !== "/courses" && coursePlan && pendingImportAction) {
+      pendingImportAction = false;
+      try {
+        const cleanUrl = new URL(location.href);
+        cleanUrl.searchParams.delete("course");
+        cleanUrl.searchParams.delete("import");
+        history.replaceState(history.state, "", cleanUrl.pathname + cleanUrl.search + cleanUrl.hash);
+      } catch { /* ignore */ }
+      window.openImportDialog?.("course", coursePlan.root_folder_id || "");
+    }
 
     if (location.pathname !== "/courses" && coursePlan && (pendingPreviewWeek || pendingUploadWeek)) {
       const targetPreview = pendingPreviewWeek;
@@ -982,6 +1267,7 @@
     clearSyllabusImagePreview(false);
     resetSyllabusStages();
     renderSyllabusDialogMode();
+    if ($("project-status")) $("project-status").textContent = "";
   });
 
   $("syllabus-file")?.addEventListener("change", () => {
@@ -1001,6 +1287,29 @@
     cancelSyllabusPending();
     clearSyllabusImagePreview(true);
     $("syllabus-status").textContent = "";
+  });
+
+  $("syllabus-use-text-fallback")?.addEventListener("click", () => {
+    syllabusTextFallbackMode = true;
+    const textEl = $("syllabus-text");
+    if (textEl) {
+      textEl.classList.add("is-fallback-highlight");
+      textEl.focus();
+      textEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+    if ($("syllabus-status")) {
+      $("syllabus-status").textContent = english()
+        ? "Plain-text mode active. Paste the syllabus text above and click Start AI planning."
+        : "已切換為純文字模式：請於上方輸入框貼上課綱文字後，再點擊「開始 AI 規劃」。";
+    }
+  });
+
+  $("syllabus-open-mineru-settings")?.addEventListener("click", () => {
+    const importDialog = $("import-dialog");
+    if (importDialog?.open) importDialog.close();
+    if (typeof window.openSettings === "function") {
+      window.openSettings({ focusMineru: true });
+    }
   });
 
   $("intake-syllabus")?.addEventListener("paste", event => {
@@ -1087,6 +1396,14 @@
       return;
     }
 
+    if (activeFile && isSyllabusImageFile(activeFile) && syllabusTextFallbackMode && !text) {
+      $("syllabus-text")?.focus();
+      status.textContent = english()
+        ? "Paste or type the syllabus plain text above before starting AI planning."
+        : "請先於上方貼上或輸入純文字課綱內容，再按「開始 AI 規劃」。";
+      return;
+    }
+
     const request = ++syllabusRequest;
     clearSyllabusStageTimer();
     submitBtn.disabled = true;
@@ -1110,6 +1427,7 @@
         const form = new FormData();
         form.append("file", activeFile, name);
         if (text) form.append("text", text);
+        if (syllabusTextFallbackMode && text) form.append("skip_ocr", "1");
         if (courseId) form.append("course_id", courseId);
         if (courseTitle) form.append("course_title", courseTitle);
         const res = await api("/api/syllabus/plan", { method: "POST", body: form });
@@ -1132,6 +1450,7 @@
 
       coursePlan = result.plan;
       selectedCourse = coursePlan.id || "";
+      courseRequest++;
       archiveStatus = "";
       hideWeekPreviewBanner();
       syllabusOpenState = true;
@@ -1168,14 +1487,20 @@
           ? `Planned ${unitCount} units, prepared ${folderTotal} lecture folders, and pinned your course overview note.`
           : `已規劃 ${unitCount} 個單元、整理 ${folderTotal} 堂授課分類，並置頂課程總覽筆記。`;
       }
-      const fullSummary = summaryMsg + (result.enriched ? "" : (english()
-        ? " (Saved with automatic structure extraction while the AI model was offline.)"
-        : "（AI 模型暫時離線，已以自動結構解析完成建立。）"));
+      const fullSummary =
+        summaryMsg +
+        (result.enriched
+          ? ""
+          : (english()
+              ? " (Saved with automatic structure extraction while the AI model was offline.)"
+              : "（AI 模型暫時離線，已以自動結構解析完成建立。）")) +
+        (result.fallback_notice ? ` ${result.fallback_notice}` : "");
 
       if (syllabusTarget === target) {
         $("syllabus-text").value = "";
         $("syllabus-course-title").value = "";
         clearSyllabusImagePreview(true);
+        hideSyllabusOcrFallback();
         updateSyllabusFileLabel();
       }
       status.textContent = "";
@@ -1208,6 +1533,16 @@
       if (request !== syllabusRequest) return;
       clearSyllabusStageTimer();
       resetSyllabusStages();
+      const needsTextFallback =
+        error?.code === "MINERU_UNAVAILABLE" ||
+        error?.code === "PDF_TEXT_EMPTY" ||
+        (activeFile && isSyllabusImageFile(activeFile) && error?.status === 503);
+      if (needsTextFallback) {
+        showSyllabusOcrFallback(
+          error?.mineruUrl || state.effectiveMineruUrl || "http://127.0.0.1:8000",
+          error?.code === "PDF_TEXT_EMPTY" ? "pdf" : "mineru"
+        );
+      }
       status.textContent = friendlyError(
         error,
         "無法完成課綱規劃，請確認檔案格式或貼上課綱文字後再試。"
@@ -1248,6 +1583,7 @@
       // Auto-select if user hasn't manually chosen a folder yet.
       if (!select.value) {
         select.value = rec.folder_id;
+        window.syncOfficialCheckboxWithFolder?.();
       }
 
       const textSpan = element(
@@ -1269,6 +1605,7 @@
             select.value = rec.folder_id;
             applyBtn.textContent = english() ? "Clear" : "改回未分類";
           }
+          window.syncOfficialCheckboxWithFolder?.();
         },
         "import-folder-rec-btn"
       );
@@ -1362,7 +1699,7 @@
     } catch (error) {
       status.textContent = friendlyError(
         error,
-        "目前尚未連線到本機 Ollama 服務，請確認 Ollama 已啟動後再試。"
+        "無法產生筆記，請檢查所選模型及教材後再試。"
       );
     } finally {
       draftBusy = false;
@@ -1411,15 +1748,6 @@
   // ============================================================
   // Feature 3: PDF Self-Test Q&A Focus Modal + Pause Bar + Auto-Collapse
   // ============================================================
-  function clearQuizAutoClose() {
-    window.clearTimeout(quizState.autoCloseTimer);
-    window.clearInterval(quizState.autoCloseInterval);
-    quizState.autoCloseTimer = 0;
-    quizState.autoCloseInterval = 0;
-    const bar = $("quiz-autoclose-bar");
-    if (bar) bar.hidden = true;
-  }
-
   function setQuizScope(scope) {
     quizState.scope = scope === "full" ? "full" : "page";
     for (const btn of document.querySelectorAll("[data-quiz-scope]")) {
@@ -1435,10 +1763,25 @@
   }
 
   function showQuizView(view) {
-    $("quiz-setup").hidden = view !== "setup";
+    const inTabs = view === "setup";
+    $("quiz-tabs").hidden = !inTabs;
+    $("quiz-setup").hidden = !inTabs || quizState.tab !== "setup";
+    $("quiz-history-panel").hidden = !inTabs || quizState.tab !== "history";
     $("quiz-loading").hidden = view !== "loading";
     $("quiz-stage").hidden = view !== "stage";
     $("quiz-summary").hidden = view !== "summary";
+  }
+
+  function setQuizTab(tab) {
+    quizState.tab = tab === "history" ? "history" : "setup";
+    for (const key of ["setup", "history"]) {
+      const node = $(`quiz-tab-${key}`);
+      node.setAttribute("aria-selected", String(key === quizState.tab));
+      node.tabIndex = key === quizState.tab ? 0 : -1;
+    }
+    $("quiz-history-status").textContent = "";
+    showQuizView("setup");
+    if (quizState.tab === "history") refreshQuizHistory();
   }
 
   function hidePausedBar() {
@@ -1459,15 +1802,22 @@
     bar.hidden = false;
   }
 
-  function resetQuizSession() {
-    clearQuizAutoClose();
+  function forgetQuizSession() {
     hidePausedBar();
     quizState.questions = [];
+    quizState.sessionId = "";
+    quizState.result = null;
     quizState.index = 0;
     quizState.answers = [];
     quizState.hintsShown = [];
+  }
+
+  function resetQuizSession() {
+    forgetQuizSession();
     $("quiz-status").textContent = "";
-    showQuizView("setup");
+    $("quiz-submit-status").textContent = "";
+    $("quiz-history-status").textContent = "";
+    setQuizTab("setup");
   }
 
   function openQuizDialog() {
@@ -1477,46 +1827,43 @@
       return;
     }
 
-    // Resume seamlessly if paused on the same document.
-    if (quizState.paused && quizState.docId === doc.id && quizState.questions.length) {
-      hidePausedBar();
-      $("quiz-doc-name").textContent = quizState.docName;
-      showQuizView("stage");
-      renderCurrentQuestion();
-      $("quiz-dialog").showModal();
-      return;
-    }
-
-    clearQuizAutoClose();
+    const sameDoc = quizState.docId === doc.id;
+    if (!sameDoc) resetQuizSession();
     quizState.docId = doc.id;
     quizState.docName = doc.name;
     $("quiz-doc-name").textContent = doc.name;
     syncContextLabels();
+    hidePausedBar();
+    $("quiz-history-status").textContent = "";
 
-    if (quizState.questions.length && quizState.docId === doc.id && quizState.answers.some(a => a === null)) {
+    if (quizState.generatingDocId === doc.id && !quizState.questions.length) showQuizView("loading");
+    else if (quizState.result) renderQuizSummary(quizState.result);
+    else if (quizState.questions.length) {
       showQuizView("stage");
       renderCurrentQuestion();
-    } else {
-      resetQuizSession();
-    }
+    } else setQuizTab("setup");
     $("quiz-dialog").showModal();
+    refreshQuizHistory();
   }
 
-  async function startQuizGeneration() {
-    if (quizState.busy) return;
+  async function startQuizGeneration(weaknessId = "") {
     const doc = activeReadableDoc();
     if (!doc) return;
+    if (quizState.generatingDocId === doc.id || (quizState.submittingSessionId && quizState.submittingSessionId === quizState.sessionId)) return;
 
+    const originTab = weaknessId ? "history" : quizState.tab;
     quizState.docId = doc.id;
     quizState.docName = doc.name;
     const scope = doc.kind === "pdf" ? quizState.scope : "full";
     const page = scope === "page" ? currentPdfPage() : null;
+    const targetCount = weaknessId ? 3 : quizState.count;
+    const genSeq = ++quizGenSeq;
 
-    quizState.busy = true;
-    clearQuizAutoClose();
+    resetQuizSession();
+    quizState.generatingDocId = doc.id;
     hidePausedBar();
     $("quiz-status").textContent = "";
-    $("quiz-loading-text").textContent = quizState.count === 5
+    $("quiz-loading-text").textContent = targetCount === 5
       ? (english()
         ? "BIIBO is reading the material and preparing 5 self-test questions…"
         : "BIIBO 正在閱讀教材並為你設計 5 題課後自測…")
@@ -1529,8 +1876,15 @@
       const data = await post(`/api/documents/${encodeURIComponent(doc.id)}/quiz`, {
         scope,
         page,
-        count: quizState.count
+        count: targetCount,
+        ...(weaknessId ? { weakness_id: weaknessId } : {}),
+        course_id: resolveCourseIdForDoc(doc.id) || selectedCourse || ""
       });
+      if (genSeq !== quizGenSeq || quizState.docId !== doc.id) return;
+      if (typeof data.session_id !== "string") {
+        throw Error(tr("目前後端版本缺少測驗紀錄功能，請重新啟動 BIIBO 後端。"));
+      }
+      quizState.sessionId = data.session_id;
       quizState.questions = data.questions || [];
       quizState.index = 0;
       quizState.answers = new Array(quizState.questions.length).fill(null);
@@ -1538,13 +1892,23 @@
       showQuizView("stage");
       renderCurrentQuestion();
     } catch (error) {
-      showQuizView("setup");
-      $("quiz-status").textContent = friendlyError(
+      if (genSeq !== quizGenSeq || quizState.docId !== doc.id) return;
+      const errMsg = friendlyError(
         error,
-        "目前尚未連線到本機 Ollama 服務，請確認 Ollama 已啟動後再試。"
+        "無法產生測驗，請檢查所選模型及教材後再試。"
       );
+      if (originTab === "history") {
+        setQuizTab("history");
+        $("quiz-history-status").textContent = errMsg;
+      } else {
+        showQuizView("setup");
+        $("quiz-status").textContent = errMsg;
+      }
     } finally {
-      quizState.busy = false;
+      if (genSeq === quizGenSeq) quizState.generatingDocId = "";
+      if (quizState.docId !== doc.id && !$("quiz-loading").hidden && quizState.generatingDocId !== quizState.docId) {
+        showQuizView("setup");
+      }
     }
   }
 
@@ -1558,7 +1922,7 @@
     $("quiz-progress-label").textContent = english()
       ? `Question ${quizState.index + 1} / ${total}`
       : `第 ${quizState.index + 1} / ${total} 題`;
-    $("quiz-concept-label").textContent = q.concept || "";
+    $("quiz-concept-label").textContent = formatWeaknessTagDisplay(q.concept);
     $("quiz-progress-fill").style.width = `${Math.round(((quizState.index + 1) / total) * 100)}%`;
 
     const stemEl = $("quiz-stem");
@@ -1640,7 +2004,9 @@
     }
 
     const nextBtn = $("quiz-next-btn");
-    nextBtn.disabled = answered === null;
+    const submitting = Boolean(quizState.submittingSessionId && quizState.submittingSessionId === quizState.sessionId);
+    nextBtn.disabled = submitting || answered === null;
+    $("quiz-reset-btn").disabled = submitting;
     nextBtn.textContent = quizState.index + 1 >= total ? tr("查看結果") : tr("下一題 →");
   }
 
@@ -1666,7 +2032,7 @@
   function formatQuestionAsNoteMarkdown(q, userAnswerIdx) {
     const letters = ["A", "B", "C", "D"];
     const lines = [
-      `## ${english() ? "Self-Test Review" : "課後自測重點"} · ${q.concept}`
+      `## ${english() ? "Self-Test Review" : "課後自測重點"} · ${formatWeaknessTagDisplay(q.concept)}`
     ];
     if (q.page_ref) lines.push(`<!-- page: ${q.page_ref} -->`);
     lines.push("", `**Q：** ${q.stem}`, "");
@@ -1683,85 +2049,386 @@
     if (!q) return;
     const md = formatQuestionAsNoteMarkdown(q, quizState.answers[quizState.index]);
     $("quiz-dialog").close();
-    if (quizState.answers.some(a => a === null)) showPausedBar();
+    if (!quizState.result) showPausedBar();
     openNotes(quizState.docId, md).catch(report);
   }
 
-  function renderQuizSummary() {
+  function askMissedQuestion(session, q) {
+    window.pendingQuizQuestion = { session_id: session.id, q_id: q.q_id, doc_id: session.doc_id };
+    $("quiz-question-context").hidden = false;
+    $("quiz-dialog").close();
+    window.setRightPaneTab?.("tutor", true);
+    $("question").value = tr("請引導我理解這題以及錯誤的原因。");
+    $("question").focus();
+  }
+
+  function renderQuizSummary(session) {
     hidePausedBar();
     showQuizView("summary");
-    const total = quizState.questions.length;
-    let correct = 0;
-    const wrongItems = [];
-    quizState.questions.forEach((q, i) => {
-      if (quizState.answers[i] === q.correct_index) correct++;
-      else wrongItems.push({ q, answer: quizState.answers[i] });
-    });
-
+    const { correct, total } = session.score;
+    const wrong = session.questions.filter(q => !q.is_correct);
     const pct = total ? Math.round((correct / total) * 100) : 0;
     $("quiz-score-value").textContent = `${correct} / ${total} (${pct}%)`;
-    $("quiz-score-desc").textContent =
-      correct === total
-        ? (english()
-          ? "Excellent! You nailed every question in this check."
-          : "太棒了！這輪測驗全部答對，核心觀念都掌握得非常穩固。")
-        : (english()
-          ? `Review the ${wrongItems.length} concept(s) below or ask BIIBO for a guided walkthrough.`
-          : `有 ${wrongItems.length} 題可以再複習，建議收入筆記或直接請 BIIBO 針對弱點引導。`);
-
-    const weakWrap = $("quiz-weak-wrap");
-    const weakList = $("quiz-weak-list");
-    weakList.replaceChildren();
-    if (wrongItems.length) {
-      weakWrap.hidden = false;
-      const seen = new Set();
-      for (const item of wrongItems) {
-        const key = item.q.concept;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        const li = element("li");
-        li.textContent = item.q.page_ref ? `${key} (P.${item.q.page_ref})` : key;
-        weakList.append(li);
-      }
-    } else {
-      weakWrap.hidden = true;
-    }
-
-    $("quiz-mistakes-note").hidden = wrongItems.length === 0;
-    $("quiz-ask-weak").hidden = wrongItems.length === 0;
-
-    // Auto-collapse countdown (3.5s, cancelable).
-    clearQuizAutoClose();
-    const bar = $("quiz-autoclose-bar");
-    const txt = $("quiz-autoclose-text");
-    bar.hidden = false;
-    quizState.autoCloseRemaining = 4;
-    const renderCountdown = () => {
-      txt.textContent = english()
-        ? `Auto-closing in ${quizState.autoCloseRemaining}s…`
-        : `${quizState.autoCloseRemaining} 秒後自動收合回到閱讀器…`;
-    };
-    renderCountdown();
-    quizState.autoCloseInterval = window.setInterval(() => {
-      quizState.autoCloseRemaining -= 1;
-      if (quizState.autoCloseRemaining > 0) renderCountdown();
-    }, 1000);
-    quizState.autoCloseTimer = window.setTimeout(() => {
-      clearQuizAutoClose();
-      if ($("quiz-dialog").open) $("quiz-dialog").close();
-    }, 3600);
+    $("quiz-score-desc").textContent = tr(wrong.length ? "可逐題複習錯題，或加入個人筆記。" : "這輪測驗全部答對。");
+    $("quiz-weak-wrap").hidden = !wrong.length;
+    $("quiz-mistakes-note").hidden = !wrong.length;
+    $("quiz-weak-list").replaceChildren(...wrong.map(q => {
+      const li = element("li");
+      const label = formatWeaknessTagDisplay(q.concept_tag);
+      li.append(element("span", `${label}${q.source_page ? ` · P.${q.source_page}` : ""}`));
+      li.append(button(tr("針對這題問助教"), () => askMissedQuestion(session, q)));
+      return li;
+    }));
   }
+
+  function stripDocExtension(name) {
+    return String(name || "").replace(/\.[a-z0-9]{1,8}$/i, "").trim() || String(name || "");
+  }
+
+  function formatQuizTimestamp(iso) {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return String(iso || "");
+    const pad = n => String(n).padStart(2, "0");
+    return `${d.getFullYear()}/${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  function inferQuizScope(session) {
+    if (session?.scope_type === "weakness") {
+      return { type: "weakness", page: session.scope_page ?? null };
+    }
+    if (session?.scope_type === "page" && Number.isInteger(session.scope_page) && session.scope_page > 0) {
+      return { type: "page", page: session.scope_page };
+    }
+    if (session?.scope_type === "full") {
+      return { type: "full", page: null };
+    }
+    const pages = (session?.questions || [])
+      .map(q => q?.source_page)
+      .filter(p => Number.isInteger(p) && p > 0);
+    if (pages.length && pages.length === (session?.questions || []).length && new Set(pages).size === 1) {
+      return { type: "page", page: pages[0] };
+    }
+    return { type: "full", page: null };
+  }
+
+  function formatScopeLabel(scope) {
+    if (scope.type === "weakness") return tr("弱點強化");
+    if (scope.type === "page" && scope.page) return `P.${scope.page}`;
+    return tr("整份測驗");
+  }
+
+  function attachInlineConfirm(triggerBtn, onConfirm, options = {}) {
+    let confirmWrap = null;
+    let revertTimer = 0;
+
+    const reset = () => {
+      window.clearTimeout(revertTimer);
+      revertTimer = 0;
+      if (confirmWrap) {
+        confirmWrap.remove();
+        confirmWrap = null;
+      }
+      triggerBtn.hidden = false;
+      triggerBtn.disabled = false;
+      options.onStateChange?.(false);
+    };
+
+    triggerBtn.addEventListener("click", () => {
+      if (confirmWrap) return;
+      triggerBtn.hidden = true;
+      confirmWrap = element("span", undefined, `quiz-inline-confirm ${options.wrapClass || ""}`.trim());
+      const confirmBtn = button(tr("確定刪除"), async () => {
+        window.clearTimeout(revertTimer);
+        confirmBtn.disabled = cancelBtn.disabled = true;
+        try {
+          await onConfirm();
+        } finally {
+          reset();
+        }
+      }, "quiz-confirm-delete");
+      const cancelBtn = button(tr("取消"), () => reset(), "quiz-confirm-cancel");
+      confirmWrap.append(confirmBtn, cancelBtn);
+      triggerBtn.insertAdjacentElement("afterend", confirmWrap);
+      options.onStateChange?.(true);
+      revertTimer = window.setTimeout(reset, 4000);
+    });
+
+    return reset;
+  }
+
+  let resetClearAllConfirm = () => {};
+  const clearAllBtn = $("quiz-clear-history");
+  if (clearAllBtn) {
+    resetClearAllConfirm = attachInlineConfirm(clearAllBtn, async () => {
+      const docId = quizState.docId;
+      try {
+        await api(`/api/quiz-history?document_id=${encodeURIComponent(docId)}`, { method: "DELETE" });
+        if (window.pendingQuizQuestion?.doc_id === docId) window.clearQuizQuestion?.();
+        if (quizState.docId !== docId) return;
+        forgetQuizSession();
+        $("quiz-history-status").textContent = tr("已清除這份教材的測驗紀錄。");
+        await refreshQuizHistory();
+      } catch (error) { $("quiz-history-status").textContent = friendlyError(error); }
+    });
+  }
+
+  function formatWeaknessTagDisplay(raw) {
+    const text = String(raw || "").replace(/\s+/g, " ").trim();
+    if (!text) return "";
+    let cleaned = text.replace(/^[\[\u3010]\s*([^\[\]\u3010\u3011]+?)\s*[\]\u3011]$/, "$1").trim();
+    for (let i = 0; i < 3; i++) {
+      const next = cleaned
+        .replace(/[\s、，,：:；;（(\-]+$/g, "")
+        .replace(/\s+[a-z]$/g, "")
+        .replace(/[\s]*(?:的|與|和|及|或|之|將|把|被|對|為|於|由|從|以|在)$/g, "")
+        .trim();
+      if (next === cleaned) break;
+      cleaned = next;
+    }
+    return cleaned || text;
+  }
+
+  function appendQuizRichText(parent, rawText) {
+    const text = String(rawText || "");
+    if (!text) return;
+    const tokenRe = /\\\$|\$\$([\s\S]+?)\$\$|\$([^\s$](?:[^$\n]*?[^\s$])?)\$(?!\$)|`([^`\n]+)`|\*\*([^*\n]+)\*\*/g;
+    let last = 0;
+    let match;
+    while ((match = tokenRe.exec(text)) !== null) {
+      if (match.index > last) {
+        parent.append(document.createTextNode(text.slice(last, match.index)));
+      }
+      if (match[0] === "\\$") {
+        parent.append(document.createTextNode("$"));
+      } else if (match[1] !== undefined) {
+        parent.append(element("span", match[1].trim(), "math block"));
+      } else if (match[2] !== undefined) {
+        if (/^\d[\d,]*(?:\.\d+)?\s/.test(match[2])) {
+          parent.append(document.createTextNode(match[0]));
+        } else {
+          parent.append(element("span", match[2].trim(), "math inline"));
+        }
+      } else if (match[3] !== undefined) {
+        parent.append(element("code", match[3]));
+      } else if (match[4] !== undefined) {
+        parent.append(element("strong", match[4]));
+      }
+      last = match.index + match[0].length;
+    }
+    if (last < text.length) {
+      parent.append(document.createTextNode(text.slice(last)));
+    }
+  }
+
+  function resolveCourseIdForDoc(docId) {
+    if (!docId || !Array.isArray(courses) || !courses.length) return "";
+    const doc = (state.documents || []).find(d => d.id === docId);
+    if (!doc) return "";
+    const folderById = new Map((state.folders || []).map(f => [f.id, f]));
+    let folderId = doc.folder_id || "";
+    const seen = new Set();
+    while (folderId && !seen.has(folderId)) {
+      seen.add(folderId);
+      const matched = courses.find(c =>
+        c.root_folder_id === folderId ||
+        (Array.isArray(c.weeks) && c.weeks.some(w => w.folder_id === folderId)) ||
+        (Array.isArray(c.stages) && c.stages.some(s => s.id === folderId))
+      );
+      if (matched) return matched.id;
+      folderId = folderById.get(folderId)?.parent_id || "";
+    }
+    const overviewMatch = courses.find(c => c.overview_document_id === docId);
+    return overviewMatch ? overviewMatch.id : "";
+  }
+
+  let quizHistoryRequest = 0;
+  async function refreshQuizHistory() {
+    const docId = quizState.docId;
+    const root = $("quiz-history-list");
+    const activeRoot = $("quiz-active-list");
+    const requestId = ++quizHistoryRequest;
+    root.replaceChildren(element("p", tr("正在讀取測驗紀錄…")));
+    activeRoot.replaceChildren(element("p", tr("正在讀取測驗紀錄…")));
+    resetClearAllConfirm();
+    $("quiz-clear-history").hidden = true;
+    $("quiz-weak-hint").hidden = true;
+    try {
+      const data = await get(`/api/quiz-history?document_id=${encodeURIComponent(docId)}`);
+      if (docId !== quizState.docId || requestId !== quizHistoryRequest) return;
+      const weaknesses = Array.isArray(data.weaknesses) ? data.weaknesses : [];
+      const hint = $("quiz-weak-hint");
+      hint.hidden = !weaknesses.length;
+      hint.textContent = weaknesses.length ? (english()
+        ? `${weaknesses.length} previously missed concepts found. This quiz will reinforce them when supported by the material.`
+        : `已偵測到 ${weaknesses.length} 個歷史易錯觀念，本次出題將依教材加強複習。`) : "";
+      activeRoot.replaceChildren();
+      if (!weaknesses.length) activeRoot.append(element("p", tr("目前沒有待加強的弱點，繼續保持！"), "quiz-empty"));
+      for (const weakness of weaknesses) {
+        const card = element("div", undefined, "quiz-active-card");
+        const copy = element("div", undefined, "quiz-active-copy");
+        const count = element("span", english() ? `${weakness.error_count} mistakes` : `錯 ${weakness.error_count} 次`, "quiz-error-badge");
+        const title = element("strong", formatWeaknessTagDisplay(weakness.concept_tag));
+        title.append(count);
+        const trapDesc = element("p");
+        if (weakness.trap_note) appendQuizRichText(trapDesc, weakness.trap_note);
+        else trapDesc.textContent = tr("尚無常見誤區說明。");
+        copy.append(title, trapDesc);
+        const actions = element("div", undefined, "quiz-active-actions");
+        const masterBtn = button(tr("標記已掌握"), async () => {
+          if (masterBtn.disabled) return;
+          masterBtn.disabled = true;
+          $("quiz-history-status").textContent = "";
+          try {
+            await post(`/api/weaknesses/${encodeURIComponent(weakness.id)}/mastered`, { document_id: docId });
+            await refreshQuizHistory();
+          } catch (error) {
+            masterBtn.disabled = false;
+            $("quiz-history-status").textContent = friendlyError(error);
+          }
+        }, "quiz-weak-master-btn");
+        actions.append(
+          button(tr("針對弱點出 3 題"), () => startQuizGeneration(weakness.id), "quiz-weak-drill-btn"),
+          masterBtn
+        );
+        card.append(copy, actions);
+        activeRoot.append(card);
+      }
+      math(activeRoot);
+      root.replaceChildren();
+      const rawSessions = Array.isArray(data.sessions) ? data.sessions : [];
+      const sortedAsc = [...rawSessions].sort((a, b) => (a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : 0));
+      const perDocCount = new Map();
+      const fallbackAttempt = new Map();
+      for (const s of sortedAsc) {
+        const next = (perDocCount.get(s.doc_id) || 0) + 1;
+        perDocCount.set(s.doc_id, next);
+        fallbackAttempt.set(s.id, next);
+      }
+      const sessionsDesc = [...rawSessions].sort((a, b) => (a.created_at > b.created_at ? -1 : a.created_at < b.created_at ? 1 : 0));
+
+      $("quiz-clear-history").hidden = !sessionsDesc.length;
+      if (!sessionsDesc.length) root.append(element("p", tr("尚無測驗紀錄。"), "quiz-empty"));
+      for (const session of sessionsDesc) {
+        const detail = element("details", undefined, "quiz-history-entry");
+        detail.open = false;
+        const summary = element("summary", undefined, "quiz-history-summary");
+        const titleGroup = element("span", undefined, "quiz-history-title-group");
+        const caret = element("span", undefined, "quiz-history-caret");
+        caret.setAttribute("aria-hidden", "true");
+        const docName = stripDocExtension(session.doc_title || activeReadableDoc()?.name || tr("教材"));
+        const scopeLabel = formatScopeLabel(inferQuizScope(session));
+        const attemptNum = Number.isInteger(session.attempt_number) ? session.attempt_number : (fallbackAttempt.get(session.id) || 1);
+        const attemptText = english() ? `Attempt #${attemptNum}` : `第 ${attemptNum} 次`;
+
+        titleGroup.append(
+          caret,
+          element("span", `${docName} · ${scopeLabel}`, "quiz-history-title"),
+          element("span", attemptText, "quiz-attempt-badge")
+        );
+        const totalQ = Number(session.score?.total) || 0;
+        const correctQ = Number(session.score?.correct) || 0;
+        const ratio = totalQ > 0 ? correctQ / totalQ : 0;
+        const scoreTone = ratio <= 0 || ratio < 0.5 ? "is-low" : ratio < 1 ? "is-mid" : "is-high";
+        const meta = element("span", undefined, "quiz-history-meta");
+        meta.append(
+          element("span", `${correctQ}/${totalQ}`, `quiz-score-pill ${scoreTone}`),
+          document.createTextNode(formatQuizTimestamp(session.created_at))
+        );
+        summary.append(titleGroup, meta);
+        detail.append(summary);
+
+        const deleteBtn = button(tr("刪除此紀錄"), () => {}, "quiz-history-delete");
+        attachInlineConfirm(deleteBtn, async () => {
+          $("quiz-history-status").textContent = "";
+          try {
+            await api(`/api/quiz-history/${encodeURIComponent(session.id)}`, { method: "DELETE" });
+            if (window.pendingQuizQuestion?.session_id === session.id) window.clearQuizQuestion?.();
+            if (quizState.result?.id === session.id) forgetQuizSession();
+            await refreshQuizHistory();
+          } catch (error) { $("quiz-history-status").textContent = friendlyError(error); }
+        }, {
+          wrapClass: "quiz-history-delete-confirm",
+          onStateChange: confirming => detail.classList.toggle("is-confirming", confirming),
+        });
+        detail.append(deleteBtn);
+
+        for (const q of session.questions) {
+          const item = element("div", undefined, "quiz-history-question");
+          const stemP = element("p", undefined, "quiz-history-stem");
+          stemP.append(
+            element("span", q.is_correct ? "✓ " : "✕ ", q.is_correct ? "is-correct" : "is-wrong")
+          );
+          appendQuizRichText(stemP, q.question);
+          item.append(stemP);
+          q.options.forEach((option, i) => {
+            const letter = "ABCD"[i];
+            const isCorrectOpt = letter === q.correct_answer;
+            const isPickedWrong = !q.is_correct && letter === q.user_answer;
+            const optClass = isCorrectOpt
+              ? "quiz-history-option is-correct"
+              : isPickedWrong
+                ? "quiz-history-option is-wrong"
+                : "quiz-history-option";
+            const optEl = element("div", undefined, optClass);
+            optEl.append(element("span", `${letter}. `, "quiz-history-option-key"));
+            appendQuizRichText(optEl, option);
+            item.append(optEl);
+          });
+          const answer = element("p", undefined, "quiz-history-answer-row");
+          answer.append(element("span", `${tr("你的答案")} · ${q.user_answer}`, q.is_correct ? "is-correct" : "is-wrong"),
+            document.createTextNode("　"), element("span", `${tr("正確答案")} · ${q.correct_answer}`, "is-correct"));
+          item.append(answer);
+          if (q.trap_note) {
+            const trapP = element("p", undefined, "quiz-history-trap");
+            trapP.append(document.createTextNode(`${tr("常見誤區")} · `));
+            appendQuizRichText(trapP, q.trap_note);
+            item.append(trapP);
+          }
+          if (q.source_page && activeReadableDoc()?.kind === "pdf") item.append(button(`P.${q.source_page} · ${tr("對照原文")}`, () => {
+            $("quiz-dialog").close();
+            if (window.reader?.doc?.id === session.doc_id && typeof goPage === "function") {
+              goPage(q.source_page);
+            } else {
+              openDocument(session.doc_id, { page: q.source_page }).catch(report);
+            }
+          }));
+          if (!q.is_correct) item.append(button(tr("針對這題問助教"), () => askMissedQuestion(session, q)));
+          detail.append(item);
+        }
+        math(detail);
+        root.append(detail);
+      }
+    } catch (error) {
+      if (docId === quizState.docId && requestId === quizHistoryRequest) {
+        root.replaceChildren(element("p", friendlyError(error)));
+        activeRoot.replaceChildren();
+      }
+    }
+  }
+
+  for (const key of ["setup", "history"]) {
+    $(`quiz-tab-${key}`)?.addEventListener("click", () => setQuizTab(key));
+  }
+  $("quiz-tabs")?.addEventListener("keydown", event => {
+    if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+    event.preventDefault();
+    const next = event.key === "ArrowLeft" || event.key === "Home" ? "setup" : "history";
+    setQuizTab(next);
+    $(`quiz-tab-${next}`).focus();
+  });
+  $("quiz-open-history")?.addEventListener("click", () => {
+    setQuizTab("history");
+    $("quiz-tab-history").focus();
+  });
 
   $("reader-quiz")?.addEventListener("click", openQuizDialog);
   $("quiz-close-btn")?.addEventListener("click", () => {
-    clearQuizAutoClose();
-    const hasUnfinished = quizState.questions.length > 0 && !$("quiz-stage").hidden && quizState.answers.some(a => a === null);
+    const hasUnfinished = quizState.questions.length > 0 && !$("quiz-stage").hidden && !quizState.result;
     $("quiz-dialog").close();
     if (hasUnfinished) showPausedBar();
   });
   $("quiz-dialog")?.addEventListener("cancel", () => {
-    clearQuizAutoClose();
-    const hasUnfinished = quizState.questions.length > 0 && !$("quiz-stage").hidden && quizState.answers.some(a => a === null);
+    const hasUnfinished = quizState.questions.length > 0 && !$("quiz-stage").hidden && !quizState.result;
     if (hasUnfinished) showPausedBar();
   });
 
@@ -1794,21 +2461,39 @@
   $("quiz-jump-page")?.addEventListener("click", jumpToQuizSourcePage);
   $("quiz-clip-note")?.addEventListener("click", clipCurrentQuestionToNotes);
   $("quiz-reset-btn")?.addEventListener("click", resetQuizSession);
-  $("quiz-next-btn")?.addEventListener("click", () => {
-    if (quizState.index + 1 >= quizState.questions.length) {
-      renderQuizSummary();
-    } else {
+  $("quiz-next-btn")?.addEventListener("click", async () => {
+    if (quizState.index + 1 < quizState.questions.length) {
       quizState.index += 1;
       renderCurrentQuestion();
+      return;
+    }
+    const sessionId = quizState.sessionId;
+    if (!sessionId || quizState.submittingSessionId === sessionId) return;
+    const status = $("quiz-submit-status");
+    const reset = $("quiz-reset-btn");
+    quizState.submittingSessionId = sessionId;
+    $("quiz-next-btn").disabled = reset.disabled = true;
+    status.textContent = tr("正在儲存測驗結果…");
+    try {
+      const session = await post(`/api/quiz-history/${encodeURIComponent(sessionId)}/submit`, { answers: quizState.answers });
+      if (quizState.sessionId !== sessionId) return;
+      quizState.result = session;
+      renderQuizSummary(session);
+      refreshQuizHistory();
+    } catch (error) {
+      if (quizState.sessionId === sessionId) status.textContent = friendlyError(error);
+    } finally {
+      if (quizState.submittingSessionId === sessionId) quizState.submittingSessionId = "";
+      if (quizState.sessionId === sessionId) {
+        reset.disabled = false;
+        $("quiz-next-btn").disabled = quizState.answers[quizState.index] === null;
+      }
     }
   });
-  $("quiz-stay-btn")?.addEventListener("click", clearQuizAutoClose);
   $("quiz-retry-btn")?.addEventListener("click", () => {
-    clearQuizAutoClose();
     resetQuizSession();
   });
   $("quiz-mistakes-note")?.addEventListener("click", () => {
-    clearQuizAutoClose();
     const wrongMd = quizState.questions
       .map((q, i) => (quizState.answers[i] !== q.correct_index ? formatQuestionAsNoteMarkdown(q, quizState.answers[i]) : ""))
       .filter(Boolean)
@@ -1817,23 +2502,584 @@
     $("quiz-dialog").close();
     openNotes(quizState.docId, wrongMd).catch(report);
   });
-  $("quiz-ask-weak")?.addEventListener("click", () => {
-    clearQuizAutoClose();
-    const concepts = [...new Set(
-      quizState.questions
-        .filter((q, i) => quizState.answers[i] !== q.correct_index)
-        .map(q => q.concept)
-    )];
-    const prompt = english()
-      ? `I missed self-test questions on: ${concepts.join(", ")}. Can you explain these concepts with a simple example?`
-      : `我剛剛在課後自測中對「${concepts.join("、")}」還不夠熟悉，可以幫我重新釐清這些概念並舉個短例子嗎？`;
-    $("quiz-dialog").close();
-    if (typeof window.setRightPaneTab === "function") window.setRightPaneTab("tutor", true);
-    const box = $("question");
-    if (box) {
-      box.value = prompt;
-      box.focus();
-      $("ask").requestSubmit($("send"));
+  // ============================================================
+  // Project Milestone Quick Modal + Create Project Tab (#intake-project) + Weakness Review Plan
+  // ============================================================
+  function openProjectMilestoneDialog() {
+    if (!coursePlan?.id) return;
+    $("project-milestone-form")?.reset();
+    const nowDt = new Date();
+    const pad = n => String(n).padStart(2, "0");
+    $("pm-date").value = `${nowDt.getFullYear()}-${pad(nowDt.getMonth() + 1)}-${pad(nowDt.getDate())}`;
+    $("pm-status").textContent = "";
+    $("project-milestone-dialog")?.showModal();
+    $("pm-title")?.focus();
+  }
+
+  $("project-milestone-form")?.addEventListener("submit", async event => {
+    event.preventDefault();
+    if (!coursePlan?.id) return;
+    const status = $("pm-status");
+    const saveBtn = $("pm-save");
+    const title = $("pm-title").value.trim();
+    const date = $("pm-date").value.trim();
+    const notes = $("pm-notes").value.trim();
+    if (!title || !date) {
+      status.textContent = english() ? "Enter a title and due date." : "請輸入里程碑名稱與日期。";
+      return;
+    }
+    saveBtn.disabled = true;
+    status.textContent = english() ? "Saving…" : "儲存中…";
+    try {
+      await post(`/api/courses/${encodeURIComponent(coursePlan.id)}/milestones`, { title, date, notes });
+      $("project-milestone-dialog")?.close();
+      await refreshDocuments();
+      await refreshCoursePlan();
+      showBiiboToast(
+        english() ? "Milestone added" : "已新增專案里程碑",
+        `${title} · ${date}`
+      );
+    } catch (error) {
+      status.textContent = friendlyError(error);
+    } finally {
+      saveBtn.disabled = false;
+    }
+  });
+
+  const PROJECT_PALETTE = [
+    { id: "mint", label_zh: "森綠", label_en: "Mint", accent: "#2d8f74", tint: "rgba(45,143,116,0.12)", ink: "#1b5e4b" },
+    { id: "lavender", label_zh: "薰衣草", label_en: "Lavender", accent: "#7a68b8", tint: "rgba(122,104,184,0.13)", ink: "#4b3a84" },
+    { id: "amber", label_zh: "暖琥珀", label_en: "Amber", accent: "#c88a2e", tint: "rgba(200,138,46,0.13)", ink: "#7a4d0c" },
+    { id: "slate", label_zh: "海霧藍", label_en: "Slate", accent: "#3b7ea1", tint: "rgba(59,126,161,0.12)", ink: "#1f526e" },
+    { id: "rose", label_zh: "豆沙紅", label_en: "Rose", accent: "#c46572", tint: "rgba(196,101,114,0.12)", ink: "#842d3a" },
+    { id: "sage", label_zh: "鼠尾草", label_en: "Sage", accent: "#5a8a63", tint: "rgba(90,138,99,0.12)", ink: "#2f5a38" },
+    { id: "indigo", label_zh: "岩灰藍", label_en: "Indigo", accent: "#5c6f82", tint: "rgba(92,111,130,0.12)", ink: "#334354" },
+    { id: "terracotta", label_zh: "珊瑚橘", label_en: "Terracotta", accent: "#cc734c", tint: "rgba(204,115,76,0.13)", ink: "#873a19" }
+  ];
+
+  const COMPETITION_TEMPLATE_STAGES = () => english()
+    ? [
+        { name: "00-Official Rules", official: true },
+        { name: "01-Data & Formats", official: true },
+        { name: "02-Papers & Baseline", official: false },
+        { name: "03-Experiment Logs", official: false }
+      ]
+    : [
+        { name: "00-官方規範", official: true },
+        { name: "01-資料與格式", official: true },
+        { name: "02-論文與 Baseline", official: false },
+        { name: "03-實驗紀錄", official: false }
+      ];
+
+  const DEV_TEMPLATE_STAGES = () => english()
+    ? [
+        { name: "00-Requirements & Rubric", official: true },
+        { name: "01-System Design", official: false },
+        { name: "02-Dev Notes", official: false }
+      ]
+    : [
+        { name: "00-需求與評分標準", official: true },
+        { name: "01-系統設計文件", official: false },
+        { name: "02-開發筆記", official: false }
+      ];
+
+  let projectColor = "mint";
+  let projectStages = COMPETITION_TEMPLATE_STAGES();
+  let projectMilestones = [];
+  let projectQueuedFiles = [];
+
+  function renderProjectColorGrid() {
+    const grid = $("project-color-grid");
+    if (!grid) return;
+    grid.replaceChildren();
+    for (const entry of PROJECT_PALETTE) {
+      const selected = projectColor === entry.id;
+      const btn = element("button", undefined, `ce-color-swatch${selected ? " is-selected" : ""}`);
+      btn.type = "button";
+      btn.setAttribute("role", "radio");
+      btn.setAttribute("aria-checked", String(selected));
+      if (selected) {
+        btn.style.backgroundColor = entry.tint;
+        btn.style.color = entry.ink;
+        btn.style.borderColor = entry.accent;
+      }
+      const dot = element("span", undefined, "ce-color-dot");
+      dot.style.backgroundColor = entry.accent;
+      btn.append(dot, element("span", english() ? entry.label_en : entry.label_zh, "ce-color-label"));
+      btn.addEventListener("click", () => {
+        projectColor = entry.id;
+        renderProjectColorGrid();
+      });
+      grid.append(btn);
+    }
+  }
+
+  function syncProjectTargetStageSelect() {
+    const sel = $("project-target-stage");
+    if (!sel) return;
+    const prev = sel.value;
+    const validStages = projectStages.filter(s => (s.name || "").trim());
+    const opts = [
+      new Option(english() ? "Project root folder" : "專案根目錄", ""),
+      ...validStages.map(s => new Option(
+        s.official ? `${s.name.trim()} (${tr("官方規範")})` : s.name.trim(),
+        s.name.trim()
+      ))
+    ];
+    sel.replaceChildren(...opts);
+    if (prev && [...sel.options].some(o => o.value === prev)) {
+      sel.value = prev;
+    } else if (validStages.length) {
+      sel.value = validStages[0].name.trim();
+    }
+    if (typeof syncAllCustomSelects === "function") syncAllCustomSelects();
+  }
+
+  function renderProjectStagesList() {
+    const list = $("project-stages-list");
+    if (!list) return;
+    list.replaceChildren();
+    projectStages.forEach((stage, idx) => {
+      const row = element("div", undefined, "project-stage-edit-row");
+      const nameInput = element("input", undefined, "project-stage-edit-input");
+      nameInput.type = "text";
+      nameInput.maxLength = 80;
+      nameInput.value = stage.name || "";
+      nameInput.placeholder = english() ? "Category folder name" : "分類資料夾名稱";
+      nameInput.addEventListener("input", () => {
+        stage.name = nameInput.value;
+        syncProjectTargetStageSelect();
+      });
+      const offLabel = element("label", undefined, "checkbox-row project-official-toggle");
+      const offCheck = element("input");
+      offCheck.type = "checkbox";
+      offCheck.checked = Boolean(stage.official);
+      offCheck.addEventListener("change", () => {
+        stage.official = offCheck.checked;
+        syncProjectTargetStageSelect();
+      });
+      offLabel.append(offCheck, element("span", tr("官方規範")));
+      const rmBtn = button("×", () => {
+        projectStages.splice(idx, 1);
+        renderProjectStagesList();
+      }, "ce-row-remove");
+      rmBtn.setAttribute("aria-label", english() ? "Remove category" : "移除分類");
+      row.append(nameInput, offLabel, rmBtn);
+      list.append(row);
+    });
+    syncProjectTargetStageSelect();
+  }
+
+  function renderProjectMilestonesList() {
+    const list = $("project-milestones-list");
+    if (!list) return;
+    list.replaceChildren();
+    projectMilestones.forEach((ms, idx) => {
+      const row = element("div", undefined, "project-ms-edit-row");
+      const titleIn = element("input", undefined, "project-ms-title");
+      titleIn.type = "text";
+      titleIn.maxLength = 80;
+      titleIn.value = ms.title || "";
+      titleIn.placeholder = english() ? "Milestone title" : "里程碑名稱（如：初賽繳交）";
+      titleIn.addEventListener("input", () => { ms.title = titleIn.value; });
+      const dateIn = element("input", undefined, "project-ms-date");
+      dateIn.type = "date";
+      dateIn.value = ms.date || "";
+      dateIn.addEventListener("input", () => { ms.date = dateIn.value; });
+      const rmBtn = button("×", () => {
+        projectMilestones.splice(idx, 1);
+        renderProjectMilestonesList();
+      }, "ce-row-remove");
+      rmBtn.setAttribute("aria-label", english() ? "Remove milestone" : "移除里程碑");
+      row.append(titleIn, dateIn, rmBtn);
+      list.append(row);
+    });
+  }
+
+  function updateProjectFilesSummary() {
+    const el = $("project-files-summary");
+    if (!el) return;
+    if (!projectQueuedFiles.length) {
+      el.textContent = english() ? "Supports PDF, Markdown, TXT" : "支援 PDF、Markdown、TXT";
+      return;
+    }
+    el.textContent = english()
+      ? `${projectQueuedFiles.length} supported file(s) ready to import`
+      : `已選取 ${projectQueuedFiles.length} 份支援文件準備匯入`;
+  }
+
+  async function collectDroppedFiles(dataTransfer) {
+    const out = [];
+    const readEntry = entry => new Promise(resolve => {
+      if (entry.isFile) {
+        entry.file(f => { out.push(f); resolve(); }, () => resolve());
+      } else if (entry.isDirectory) {
+        const reader = entry.createReader();
+        const readBatch = () => {
+          reader.readEntries(async entries => {
+            if (!entries.length) { resolve(); return; }
+            for (const sub of entries) await readEntry(sub);
+            readBatch();
+          }, () => resolve());
+        };
+        readBatch();
+      } else {
+        resolve();
+      }
+    });
+    const items = [...(dataTransfer?.items || [])];
+    if (items.length && typeof items[0].webkitGetAsEntry === "function") {
+      // Extract all entries synchronously before the first await so Chromium does not clear DataTransferItemList.
+      const entries = items.map(item => item.webkitGetAsEntry()).filter(Boolean);
+      for (const entry of entries) {
+        await readEntry(entry);
+      }
+    } else {
+      out.push(...(dataTransfer?.files || []));
+    }
+    return out.filter(f => /\.(pdf|md|txt)$/i.test(f.name));
+  }
+
+  function resetProjectCreateForm() {
+    $("project-create-form")?.reset();
+    projectColor = "mint";
+    projectStages = COMPETITION_TEMPLATE_STAGES();
+    projectMilestones = [];
+    projectQueuedFiles = [];
+    $("project-status").textContent = "";
+    renderProjectColorGrid();
+    renderProjectStagesList();
+    renderProjectMilestonesList();
+    updateProjectFilesSummary();
+  }
+
+  window.openNewProjectModal = () => {
+    resetProjectCreateForm();
+    window.showIntakeDialog?.("project");
+    $("project-title")?.focus();
+  };
+
+  if ($("project-create-form")) {
+    resetProjectCreateForm();
+    $("project-tpl-competition")?.addEventListener("click", () => {
+      projectStages = COMPETITION_TEMPLATE_STAGES();
+      renderProjectStagesList();
+    });
+    $("project-tpl-dev")?.addEventListener("click", () => {
+      projectStages = DEV_TEMPLATE_STAGES();
+      renderProjectStagesList();
+    });
+    $("project-add-stage")?.addEventListener("click", () => {
+      projectStages.push({ name: "", official: false });
+      renderProjectStagesList();
+      $("project-stages-list")?.querySelector(".project-stage-edit-row:last-child input")?.focus();
+    });
+    $("project-add-milestone")?.addEventListener("click", () => {
+      projectMilestones.push({ title: "", date: "" });
+      renderProjectMilestonesList();
+      $("project-milestones-list")?.querySelector(".project-ms-edit-row:last-child input")?.focus();
+    });
+    $("project-files")?.addEventListener("change", () => {
+      const files = [...($("project-files")?.files || [])].filter(f => /\.(pdf|md|txt)$/i.test(f.name));
+      projectQueuedFiles = files;
+      updateProjectFilesSummary();
+    });
+    $("project-pick-folder")?.addEventListener("click", () => {
+      $("project-folder-files")?.click();
+    });
+    $("project-folder-files")?.addEventListener("change", () => {
+      const files = [...($("project-folder-files")?.files || [])].filter(f => /\.(pdf|md|txt)$/i.test(f.name));
+      projectQueuedFiles = files;
+      updateProjectFilesSummary();
+    });
+
+    const pDrop = $("project-dropzone");
+    if (pDrop) {
+      let depth = 0;
+      pDrop.addEventListener("dragenter", e => {
+        if (!e.dataTransfer?.types?.includes("Files")) return;
+        e.preventDefault();
+        depth++;
+        pDrop.classList.add("is-dragover");
+      });
+      pDrop.addEventListener("dragover", e => {
+        if (!e.dataTransfer?.types?.includes("Files")) return;
+        e.preventDefault();
+        pDrop.classList.add("is-dragover");
+      });
+      pDrop.addEventListener("dragleave", () => {
+        depth = Math.max(0, depth - 1);
+        if (!depth) pDrop.classList.remove("is-dragover");
+      });
+      pDrop.addEventListener("drop", async e => {
+        e.preventDefault();
+        depth = 0;
+        pDrop.classList.remove("is-dragover");
+        const dropped = await collectDroppedFiles(e.dataTransfer);
+        if (!dropped.length) {
+          $("project-status").textContent = tr("僅支援 PDF、Markdown 或 TXT 檔案。");
+          return;
+        }
+        projectQueuedFiles = dropped;
+        $("project-status").textContent = "";
+        updateProjectFilesSummary();
+      });
+    }
+
+    $("project-create-form").addEventListener("submit", async event => {
+      event.preventDefault();
+      const status = $("project-status");
+      const submitBtn = $("project-submit");
+      const title = $("project-title").value.trim();
+      if (!title) {
+        status.textContent = english() ? "Please enter a project name." : "請輸入專案名稱。";
+        $("project-title").focus();
+        return;
+      }
+      const stages = projectStages
+        .map(s => ({ name: (s.name || "").trim(), official: Boolean(s.official) }))
+        .filter(s => s.name);
+      const exams = projectMilestones
+        .map(m => ({ title: (m.title || "").trim(), date: (m.date || "").trim(), week: null, notes: "" }))
+        .filter(m => m.title);
+
+      submitBtn.disabled = true;
+      status.textContent = english() ? "Creating project workspace…" : "正在建立專案工作區…";
+      try {
+        const res = await post("/api/courses", {
+          workspace_type: "project",
+          course_title: title,
+          summary: $("project-summary").value.trim(),
+          schedule: { color: projectColor, weekdays: [], start_date_override: null, location: "" },
+          weeks: [],
+          stages,
+          exams
+        });
+        const createdPlan = res.plan;
+        const createdStages = Array.isArray(res.created_stages) ? res.created_stages : [];
+        const targetStageName = ($("project-target-stage")?.value || "").replace(/\s+/g, " ").trim();
+        const matchedStage = createdStages.find(s => s.name === targetStageName);
+        const targetFolderId = matchedStage?.id || createdPlan.root_folder_id || "";
+        const targetOfficial = Boolean(matchedStage?.official);
+
+        const importedCount = projectQueuedFiles.length;
+        if (importedCount && typeof window.uploadMaterialFiles === "function") {
+          status.textContent = english()
+            ? `Importing ${importedCount} file(s)…`
+            : `正在匯入 ${importedCount} 份資料…`;
+          await window.uploadMaterialFiles(projectQueuedFiles, {
+            folderId: targetFolderId,
+            official: targetOfficial,
+            onProgress: (done, total) => {
+              status.textContent = english()
+                ? `Queued ${done} / ${total} files…`
+                : `已排入匯入 ${done} / ${total} 份資料…`;
+            }
+          });
+        }
+
+        selectedCourse = createdPlan.id;
+        coursePlan = createdPlan;
+        courseRequest++;
+        await refreshDocuments();
+        await refreshCoursePlan();
+        if (typeof window.refreshCoursesView === "function") await window.refreshCoursesView();
+        resetProjectCreateForm();
+        $("import-dialog")?.close();
+        showBiiboToast(
+          english() ? `Project created · ${title}` : `專案建立完成 · ${title}`,
+          english()
+            ? `${createdStages.length} categories ready${importedCount ? ` · imported ${importedCount} file(s)` : ""}`
+            : `已建立 ${createdStages.length} 個分類${importedCount ? `並匯入 ${importedCount} 份資料` : ""}`
+        );
+      } catch (error) {
+        status.textContent = friendlyError(error);
+      } finally {
+        submitBtn.disabled = false;
+      }
+    });
+  }
+
+  let weaknessDraft = null;
+  let weaknessReqSeq = 0;
+
+  function syncQuizScheduleButtons(hasSuggestion) {
+    const runBtn = $("quiz-schedule-run");
+    const saveNoteBtn = $("quiz-schedule-save-note");
+    const eventBtn = $("quiz-schedule-event");
+    if (runBtn) {
+      runBtn.textContent = tr(hasSuggestion ? "重新產生" : "產生複習建議");
+      runBtn.classList.toggle("primary", !hasSuggestion);
+    }
+    if (saveNoteBtn) {
+      saveNoteBtn.hidden = !hasSuggestion;
+      saveNoteBtn.disabled = false;
+    }
+    if (eventBtn) {
+      eventBtn.hidden = !hasSuggestion;
+    }
+  }
+
+  function setQuizScheduleStatus(message = "") {
+    const statusEl = $("quiz-schedule-status");
+    if (statusEl) statusEl.textContent = message;
+  }
+
+  function trimEventNotesCleanly(text, maxChars = 500) {
+    const clean = String(text || "").trim();
+    if (clean.length <= maxChars) return clean;
+    const cut = clean.slice(0, maxChars);
+    const lastBreak = Math.max(cut.lastIndexOf("\n"), cut.lastIndexOf("。"), cut.lastIndexOf(". "));
+    return lastBreak > maxChars * 0.6 ? `${cut.slice(0, lastBreak + 1).trim()} …` : `${cut.trim()} …`;
+  }
+
+  $("quiz-open-weakness-plan")?.addEventListener("click", () => {
+    const select = $("quiz-schedule-course");
+    if (!select) return;
+    select.replaceChildren(...courses.map(c => new Option(c.course_title, c.id)));
+    const docCourseId = resolveCourseIdForDoc(quizState.docId);
+    const preferredCourse = (docCourseId && courses.some(c => c.id === docCourseId))
+      ? docCourseId
+      : (selectedCourse && courses.some(c => c.id === selectedCourse) ? selectedCourse : "");
+    if (preferredCourse) select.value = preferredCourse;
+    weaknessDraft = null;
+    weaknessReqSeq++;
+    const hasCourses = courses.length > 0;
+    $("quiz-schedule-run").disabled = !hasCourses;
+    select.disabled = !hasCourses;
+    if (typeof syncAllCustomSelects === "function") syncAllCustomSelects();
+    $("quiz-schedule-result").textContent = "";
+    setQuizScheduleStatus(hasCourses ? "" : (english() ? "Create or import a course first." : "請先建立或匯入課程。"));
+    syncQuizScheduleButtons(false);
+    $("quiz-schedule-dialog")?.showModal();
+  });
+  $("quiz-schedule-course")?.addEventListener("change", () => {
+    weaknessDraft = null;
+    weaknessReqSeq++;
+    syncQuizScheduleButtons(false);
+    $("quiz-schedule-result").textContent = "";
+    setQuizScheduleStatus("");
+  });
+  $("quiz-schedule-run")?.addEventListener("click", async () => {
+    const btn = $("quiz-schedule-run");
+    const result = $("quiz-schedule-result");
+    const select = $("quiz-schedule-course");
+    const courseId = select.value;
+    if (!courseId) { setQuizScheduleStatus(english() ? "Select a course first." : "請先選擇課程。"); return; }
+    const reqSeq = ++weaknessReqSeq;
+    btn.disabled = true;
+    select.disabled = true;
+    if (typeof syncAllCustomSelects === "function") syncAllCustomSelects();
+    syncQuizScheduleButtons(false);
+    setQuizScheduleStatus("");
+    result.textContent = english() ? "Generating…" : "正在產生建議…";
+    try {
+      const data = await post(`/api/courses/${encodeURIComponent(courseId)}/quiz-schedule`, {});
+      if (reqSeq !== weaknessReqSeq || select.value !== courseId || !$("quiz-schedule-dialog").open) return;
+      if (data.no_data) {
+        result.textContent = english()
+          ? "No active mistakes to review for this course yet."
+          : "目前這門課沒有待複習的弱點紀錄。";
+      } else if (data.html) {
+        result.innerHTML = data.html;
+        if (typeof math === "function") math(result);
+      } else {
+        result.textContent = data.suggestion || "";
+      }
+      weaknessDraft = data.suggestion ? { courseId, notes: data.suggestion } : null;
+      syncQuizScheduleButtons(Boolean(weaknessDraft));
+    } catch (error) {
+      if (reqSeq === weaknessReqSeq && $("quiz-schedule-dialog").open) {
+        result.textContent = "";
+        setQuizScheduleStatus(friendlyError(error));
+        syncQuizScheduleButtons(Boolean(weaknessDraft));
+      }
+    } finally {
+      if (reqSeq === weaknessReqSeq) {
+        btn.disabled = false;
+        select.disabled = false;
+        if (typeof syncAllCustomSelects === "function") syncAllCustomSelects();
+      }
+    }
+  });
+  $("quiz-schedule-save-note")?.addEventListener("click", async () => {
+    if (!weaknessDraft?.notes) return;
+    const saveBtn = $("quiz-schedule-save-note");
+    const runBtn = $("quiz-schedule-run");
+    const eventBtn = $("quiz-schedule-event");
+    const courseTitle = courses.find(c => c.id === weaknessDraft.courseId)?.course_title || "";
+    const nowDt = new Date();
+    const pad = n => String(n).padStart(2, "0");
+    const today = `${nowDt.getFullYear()}-${pad(nowDt.getMonth() + 1)}-${pad(nowDt.getDate())}`;
+    const noteTitle = english()
+      ? `${courseTitle || "Study"} · Weakness Review Plan (${today})`
+      : `${courseTitle || "課程"} · 錯題複習建議 (${today})`;
+    const activeDoc = activeReadableDoc();
+    const candidateSourceId = (typeof originalDocument === "function" ? originalDocument(activeDoc) : null) || quizState.docId || null;
+    const candidateCourseId = candidateSourceId ? resolveCourseIdForDoc(candidateSourceId) : "";
+    const sourceId = candidateSourceId && (!candidateCourseId || candidateCourseId === weaknessDraft.courseId)
+      ? candidateSourceId
+      : null;
+    const markdown = `# ${noteTitle}\n\n${weaknessDraft.notes.trim()}`;
+
+    saveBtn.disabled = true;
+    if (runBtn) runBtn.disabled = true;
+    if (eventBtn) eventBtn.disabled = true;
+    setQuizScheduleStatus("");
+    const originalLabel = saveBtn.textContent;
+    saveBtn.textContent = tr("正在儲存筆記…");
+    try {
+      const saved = await post("/api/notes", {
+        original_id: sourceId,
+        title: noteTitle,
+        markdown
+      });
+      await refreshDocuments();
+      $("quiz-schedule-dialog")?.close();
+      $("quiz-dialog")?.close();
+      if (typeof openNotes === "function") {
+        await openNotes(sourceId, "", saved.id);
+      }
+      showBiiboToast(tr("已儲存至個人筆記"), noteTitle);
+    } catch (error) {
+      setQuizScheduleStatus(friendlyError(error));
+    } finally {
+      saveBtn.textContent = originalLabel;
+      saveBtn.disabled = false;
+      if (runBtn) runBtn.disabled = false;
+      if (eventBtn) eventBtn.disabled = false;
+    }
+  });
+  $("quiz-schedule-event")?.addEventListener("click", async () => {
+    if (!weaknessDraft) return;
+    setQuizScheduleStatus("");
+    const eventNotes = trimEventNotesCleanly(weaknessDraft.notes, 500);
+    if (typeof window.openCustomEventWithDraft === "function") {
+      $("quiz-schedule-dialog").close();
+      window.openCustomEventWithDraft({
+        title: tr("複習弱點"),
+        course_id: weaknessDraft.courseId,
+        notes: eventNotes
+      });
+      return;
+    }
+    try {
+      const tmr = new Date();
+      tmr.setDate(tmr.getDate() + 1);
+      const pad = n => String(n).padStart(2, "0");
+      const tomorrow = `${tmr.getFullYear()}-${pad(tmr.getMonth() + 1)}-${pad(tmr.getDate())}`;
+      await post("/api/calendar/events", {
+        title: tr("複習弱點"),
+        date: tomorrow,
+        category: "todo",
+        course_id: weaknessDraft.courseId,
+        notes: eventNotes,
+        source: "quiz_review"
+      });
+      $("quiz-schedule-dialog").close();
+      showBiiboToast(tr("已新增複習事件"), `${tr("複習弱點")} · ${tomorrow}`);
+    } catch (error) {
+      setQuizScheduleStatus(friendlyError(error));
     }
   });
 
@@ -1845,8 +3091,14 @@
     renderSyllabusPanel();
     syncContextLabels();
     updateSyllabusFileLabel();
+    renderProjectColorGrid();
+    renderProjectStagesList();
+    renderProjectMilestonesList();
+    updateProjectFilesSummary();
     if (activePreviewWeek) showWeekPreviewBanner(activePreviewWeek);
     if (quizState.paused) showPausedBar();
+    if ($("quiz-dialog")?.open && quizState.result && !$("quiz-summary").hidden) renderQuizSummary(quizState.result);
+    if ($("quiz-dialog")?.open) refreshQuizHistory();
   });
 
   window.refreshSyllabusPlan();

@@ -32,7 +32,7 @@ Upload a syllabus (PDF, screenshot, clipboard image `Ctrl+V`/`Cmd+V`, Markdown, 
 
 Click **Ask this page** or highlight any passage to ask BIIBO in **Hint**, **Concept**, **Debug**, or **Ask** mode. When evidence is available, answers may include citations (`S1`, `S2`, ...) and expandable excerpts. Check the excerpt against the answer; when evidence is insufficient, the tutor may abstain.
 
-Settings includes an optional advanced section for context, output limit, retrieval Top-k, and temperature. Auto mode chooses a candidate count based on the context budget and question length. Ollama limits are read from local metadata; when a Gemini key is configured, its separate input and output limits are requested from Google. Unavailable limits are reported as unknown. The input budget uses UTF-8 bytes and reserved space as an estimate, not a model tokenizer, so provider limits cannot be guaranteed. Older conversation turns that do not fit are omitted with a warning. CLI tools control their own output length and temperature. Citations still require checking against their sources.
+Settings includes an optional advanced section for context, output limit, retrieval Top-k, and temperature. These controls apply to tutor answers; syllabus planning, notes, and quizzes use their own generation settings. Auto mode chooses a candidate count based on the context budget and question length. Ollama limits are read from local metadata; when a Gemini key is configured, its separate input and output limits are requested from Google. For other models or unavailable metadata, the app may use estimates based on the provider or model name; these are not verified limits. The input budget reserves space and converts tokens to UTF-8 bytes at an estimated 2.5 bytes per token; this is not a model tokenizer, so provider limits cannot be guaranteed. For local models, auto mode uses up to 8192 tokens of context when the model limit is detected, and 4096 otherwise. Long syllabi are sent to the model in several complete batches. Replacing smart-schedule tasks only removes untouched ones for the courses being applied; edited and completed tasks are kept. Older conversation turns that do not fit are omitted with a warning. CLI tools control their own output length and temperature. Citations still require checking against their sources.
 
 PDF page numbers are displayed only when that page exists among the source document's parsed blocks; otherwise the citation is shown as a passage with a warning. Notes can link to explicitly mentioned, existing single PDF pages; page ranges are not expanded. Page existence does not establish semantic support or complete multi-page provenance. Some providers or models may ignore parameters such as temperature.
 
@@ -89,8 +89,8 @@ Please deploy a local MinerU HTTP API service on this machine for BIIBO (Local P
 1. Detect my OS, Python version, and hardware acceleration (NVIDIA CUDA GPU, Apple Silicon MPS, or CPU-only) and choose the most suitable MinerU installation method (prefer `uv` or an isolated Python virtual environment).
 2. Install MinerU (`mineru[all]` or the appropriate official package for my hardware) and download any required OCR/layout models if prompted.
 3. Start the local MinerU HTTP API server bound to loopback on port 8000 (`http://127.0.0.1:8000`, e.g., `mineru-api --host 127.0.0.1 --port 8000` or the equivalent server entry point for the installed version).
-4. Verify the service is healthy by requesting `GET http://127.0.0.1:8000/openapi.json` and confirming that either `/file_parse` or `/v1/tasks` is exposed in the OpenAPI schema.
-5. Check `.env` in this repository (create from `.env.example` if missing) and ensure `AITA_MINERU_URL=http://127.0.0.1:8000` is configured.
+4. Verify the service is healthy by requesting its `/openapi.json` and confirming that `/v1/tasks`, `/v1/file_parse`, or `/file_parse` is exposed in the OpenAPI schema.
+5. Configure `AITA_MINERU_URL=http://127.0.0.1:8000` in the environment used to start BIIBO. If using `.env`, start BIIBO with Node's `--env-file=.env` as described below.
 6. Provide me with the exact single command to restart the MinerU service in the future.
 ```
 
@@ -128,6 +128,8 @@ npm run start
 ollama pull bge-m3
 ```
 
+Dense and Hybrid use `bge-m3` by default. To use another locally installed Ollama embedding model, set `AITA_EMBED_MODEL` before starting the server; its model digest keeps vector caches separate. `AITA_DENSE_MIN_SIMILARITY` optionally sets the minimum cosine similarity from -1 to 1; its default remains `0.48`. Choose a threshold by evaluating retrieval quality and latency for your model and materials. An invalid threshold causes Dense / Hybrid requests to fall back to TF-IDF with a warning.
+
 The default `qwen3.5:0.8b` is a lightweight starting point, but local tests found serious factual errors even with relevant evidence. For comparison, this workspace tested `qwen3.5:9b-q4_K_M` with Hybrid retrieval; it needs more memory and can still make mistakes. If your hardware supports it, install it with `ollama pull qwen3.5:9b-q4_K_M`, then select it and Hybrid in Settings. Existing saved preferences are not changed automatically.
 
 Run only one BIIBO server against the same `data/` directory. After updating backend code, stop the existing server from its terminal and start it again from the project root; refreshing the browser alone does not reload the backend.
@@ -144,7 +146,17 @@ http://127.0.0.1:3000/library
 cp .env.example .env
 ```
 
-Edit `.env` to adjust `HOST`, `PORT`, `OLLAMA_URL`, `LMSTUDIO_URL`, `AITA_MINERU_URL`, or server-side Cloud API keys.
+Edit `.env` to adjust `HOST`, `PORT`, `OLLAMA_URL`, `LMSTUDIO_URL`, `AITA_MINERU_URL`, `AITA_EMBED_MODEL`, `AITA_DENSE_MIN_SIMILARITY`, or server-side Cloud API keys. To explicitly load that file with the Node.js 22+ prerequisite, start the server from the project root:
+
+```bash
+node --env-file=.env --import tsx server.ts
+```
+
+The `npm run start` / `bun run start` scripts do not explicitly load `.env`; do not assume values in the file are active with those commands. Alternatively, export environment variables in the shell before starting. Existing process environment variables take precedence over values in `.env`.
+
+### Self-Test Quiz, Weakness Tracking & Study Planning
+
+Quiz history and its derived weakness profile are stored separately in `BIIBO_DATA_DIR` (default `./data`). Quiz generation, note drafts, missed question review, and calendar study planning all use the provider and model selected in Tutor Settings, including CLI engines. The selected provider receives relevant material excerpts, brief concept tags from active weaknesses for quiz generation and note drafts, weekly mistake counts/tags for study planning, and a short summary of the selected attempt for missed question review. Submissions are graded locally without calling a model. Completed results survive a restart. An unsubmitted quiz expires on restart. Two consecutive quizzes with all answers correct for a previously missed concept mark it mastered; you can also mark one mastered manually. A later mistake reactivates it. The **Weaknesses & quiz history** tab lists active weaknesses and past results for the current material. It can start a three-question review focused on one concept, delete a result, or clear that material's history after confirmation. Clearing history also removes the weaknesses derived from it. Calendar review suggestions can prefill an event for you to check and save. Weakness summaries use conservative UTF-8 byte limits rather than exact model token counts. If the frontend reports that quiz history is unavailable, restart the BIIBO backend and generate a new quiz.
 
 ### Common Workflows
 
@@ -155,13 +167,13 @@ Edit `.env` to adjust `HOST`, `PORT`, `OLLAMA_URL`, `LMSTUDIO_URL`, `AITA_MINERU
 | **Link Markdown Notes to PDF Pages** | In a UTF-8 Markdown file, add `<!-- page: N -->` (1-based physical page number) on its own line below a heading, then pick the matching source PDF during import. |
 | **Mark Official Course Policies** | Check **official announcement** when importing syllabus rules or grading policies so BIIBO treats them as authoritative references. |
 | **Switch AI Engines** | Open **Settings** to switch between **Local Models** (Ollama / LM Studio), **Local CLI** (Antigravity / Claude Code / Codex), and **Cloud API**. Cloud keys entered in the UI are saved locally to the Git-ignored `data/provider-keys.json`. |
-| **Review & Export Conversations** | Open **Conversations** in the top bar to preview past threads and batch-export selected chats as **AITA JSON** or **Markdown**. |
+| **Review & Export Conversations** | Open **Conversations** in the top bar to preview past threads and batch-export selected chats as **AITA JSON** or **Markdown**. Each new turn records its time and the AI CUP stage chosen beside the question box (task, data, modeling, submission, review), and both appear in the preview and exports; older turns have no time. |
 
 ### Upgrade from Python AITA & Backups
 
 - On first startup, if `data/biibo-store.json` does not yet exist, BIIBO reads `aita/data/aita.sqlite3` (or the directory set in `AITA_DATA`) in read-only mode and migrates documents, chunks, folders, notes, conversations, and settings into `data/biibo-store.json` and `data/blobs/`.
 - Stop BIIBO and back up the entire `data/` directory to preserve your library (keep `data/provider-keys.json` private).
-- To keep browser preferences (highlights and reading positions) from a previous `127.0.0.1:8766` setup, set `PORT=8766` in `.env` before starting.
+- To keep browser preferences (highlights and reading positions) from a previous `127.0.0.1:8766` setup, set `PORT=8766` in the process environment, or in `.env` when using the explicit `--env-file` startup command above.
 
 ### Network Access & Security
 

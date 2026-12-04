@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import JSZip from 'jszip';
 import { Block, DocumentRecord, store } from './store.js';
+import { isLoopbackHttpUrl, mineruUrl } from './config.js';
 
 export const MAX_UPLOAD = 50 * 1024 * 1024;
 export const PARSER_REVISION = 'blocks-v1';
@@ -36,19 +37,15 @@ function mimeTypeForMinerU(name: string): { mime: string; isImage: boolean } {
 export async function mineruParse(
   name: string,
   raw: Buffer,
-  options?: { ocrMode?: 'auto' | 'ocr' }
+  options?: { ocrMode?: 'auto' | 'ocr'; baseUrl?: string | null }
 ): Promise<Buffer> {
   const { mime, isImage } = mimeTypeForMinerU(name);
   const ocrMode = options?.ocrMode ?? (isImage ? 'ocr' : 'auto');
-  const base = (process.env.AITA_MINERU_URL || 'http://127.0.0.1:8000').replace(/\/+$/, '');
-  const origin = new URL(base);
-  if (
-    origin.protocol !== 'http:' ||
-    !['127.0.0.1', 'localhost', '[::1]', '::1'].includes(origin.hostname) ||
-    origin.username
-  ) {
+  const base = mineruUrl(options?.baseUrl ?? store.settings.mineru_url);
+  if (!isLoopbackHttpUrl(base)) {
     throw new Error('MinerU 位址必須是本機 HTTP 服務。');
   }
+  const origin = new URL(base);
 
   const req = async (method: string, targetPath: string, init: RequestInit = {}, timeoutMs = 5000): Promise<Response> => {
     const url = new URL(targetPath, `${base}/`);
@@ -111,6 +108,33 @@ export async function mineruParse(
     throw new Error('MinerU 解析逾時。');
   }
 
+  if ('/v1/file_parse' in paths) {
+    const form = new FormData();
+    form.append('file', new Blob([new Uint8Array(raw)], { type: mime }), name);
+    form.append('ocr_mode', ocrMode);
+    form.append('output_formats', 'default');
+    form.append('wait_timeout', '0');
+    const response = await req('POST', '/v1/file_parse', { body: form }, 45000);
+    if (response.status === 200) return Buffer.from(await response.arrayBuffer());
+    if (response.status !== 202) throw new Error(`MinerU HTTP ${response.status}`);
+    const accepted = await response.json() as { status_url?: unknown };
+    if (typeof accepted.status_url !== 'string' || !accepted.status_url.trim()) throw new Error('MinerU 未提供任務狀態位址。');
+    const deadline = Date.now() + 360_000;
+    while (Date.now() < deadline) {
+      const status = await (await req('GET', accepted.status_url, {}, 10000)).json() as { status?: unknown; result_url?: unknown };
+      if (status.status === 'completed') {
+        if (typeof status.result_url !== 'string' || !status.result_url.trim()) throw new Error('MinerU 未提供解析結果位址。');
+        return Buffer.from(await (await req('GET', status.result_url, {}, 60000)).arrayBuffer());
+      }
+      if (status.status === 'submission_unknown') throw new Error('MinerU 任務提交狀態未知，請先檢查本機 MinerU 日誌。');
+      if (status.status === 'failed' || status.status === 'canceled' || status.status === 'cancelled') {
+        throw new Error('MinerU 解析失敗，請查看本機 MinerU 日誌。');
+      }
+      await new Promise(resolve => setTimeout(resolve, 1000));
+    }
+    throw new Error('MinerU 解析逾時。');
+  }
+
   if ('/file_parse' in paths) {
     const form = new FormData();
     form.append('files', new Blob([new Uint8Array(raw)], { type: mime }), name);
@@ -126,7 +150,44 @@ export async function mineruParse(
     return Buffer.from(await res.arrayBuffer());
   }
 
-  throw new Error('服務未提供 /v1/tasks 或 /file_parse。');
+  throw new Error('服務未提供 /v1/tasks、/v1/file_parse 或 /file_parse。');
+}
+
+export async function probeMineru(
+  baseUrl?: string | null
+): Promise<{ url: string; api_mode: 'v1/tasks' | 'v1/file_parse' | 'legacy'; latency_ms: number }> {
+  const base = mineruUrl(baseUrl ?? store.settings.mineru_url);
+  if (!isLoopbackHttpUrl(base)) {
+    throw new Error('MinerU 位址必須是本機 HTTP 服務。');
+  }
+  const origin = new URL(base);
+  const target = new URL('/openapi.json', `${base}/`);
+  if (target.origin !== origin.origin) {
+    throw new Error('MinerU 回傳了外部位址。');
+  }
+  const started = Date.now();
+  const res = await fetch(target.toString(), {
+    method: 'GET',
+    redirect: 'manual',
+    signal: AbortSignal.timeout(2500),
+  });
+  if (!res.ok || (res.status >= 300 && res.status < 400)) {
+    throw new Error(`MinerU HTTP ${res.status}`);
+  }
+  const spec = (await res.json()) as { paths?: Record<string, unknown> };
+  const paths = spec?.paths || {};
+  const api_mode =
+    '/v1/tasks' in paths
+      ? 'v1/tasks'
+      : '/v1/file_parse' in paths
+        ? 'v1/file_parse'
+        : '/file_parse' in paths
+          ? 'legacy'
+          : null;
+  if (!api_mode) {
+    throw new Error('本機 MinerU 服務未提供可用的解析端點（/v1/tasks、/v1/file_parse 或 /file_parse）。');
+  }
+  return { url: base, api_mode, latency_ms: Date.now() - started };
 }
 
 export async function extractPdfLocally(raw: Buffer): Promise<{ markdown: string; blocks: Block[]; assets: Map<string, Buffer> }> {
@@ -341,8 +402,13 @@ export function pdfBlocks(structured: unknown): Block[] {
         : Array.isArray(rawContent)
           ? rawContent.map((v) => String(v)).join(' ')
           : '';
+    if (!content && (kind === 'list' || kind === 'index') && Array.isArray(block.list_items)) {
+      content = block.list_items.filter((item): item is string => typeof item === 'string').join('\n');
+    }
 
-    const captionValues = (block.captions || block.image_caption || []) as Array<unknown>;
+    const hasCaption = (v: unknown) => Array.isArray(v) ? v.length > 0 : Boolean(v);
+    const captionSource = [block.captions, block.image_caption, block[`${kind}_caption`]].find(hasCaption) || [];
+    const captionValues = Array.isArray(captionSource) ? captionSource : [captionSource];
     const captions = captionValues
       .map((c) => (c && typeof c === 'object' && 'content' in c ? String((c as { content?: unknown }).content || '') : String(c)))
       .join(' ');
@@ -357,8 +423,10 @@ export function pdfBlocks(structured: unknown): Block[] {
     } else if (kind === 'table') {
       content = typeof block.table_body === 'string' ? block.table_body : content;
     } else if (kind === 'code') {
-      content = typeof block.code_body === 'string' ? block.code_body : content;
-      if (block.sub_type !== 'algorithm') {
+      const legacyCode = typeof block.code_body === 'string';
+      content = legacyCode ? block.code_body as string : content;
+      const alreadyFenced = /^\s*(`{3,}|~{3,})[^\n]*\r?\n[\s\S]*\r?\n\1\s*$/.test(content);
+      if (block.sub_type !== 'algorithm' && (legacyCode || !alreadyFenced)) {
         content = '```\n' + content + '\n```';
       }
     }

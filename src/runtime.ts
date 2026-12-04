@@ -1,4 +1,5 @@
 import type { EngineGroup, ModelProvider } from './store.js';
+import { CLI_REASONING_LEVELS, ollamaUrl } from './config.js';
 
 export interface RuntimeSettings {
   mode: 'auto' | 'advanced';
@@ -35,7 +36,7 @@ export const PROMPT_RESERVE_BYTES = 800;
 
 export function providerGroupFor(provider: ModelProvider): EngineGroup {
   if (provider === 'ollama' || provider === 'lmstudio') return 'local';
-  if (provider === 'antigravity-cli' || provider === 'claude-code' || provider === 'codex-cli') return 'cli';
+  if (Object.hasOwn(CLI_REASONING_LEVELS, provider)) return 'cli';
   return 'cloud';
 }
 
@@ -127,7 +128,7 @@ export async function modelCapabilities(
   const unknown = { context_limit: null, can_chat: null, can_disable_thinking: null };
   if (provider !== 'ollama') return unknown;
   try {
-    const base = (process.env.OLLAMA_URL || 'http://127.0.0.1:11434').replace(/\/+$/, '');
+    const base = ollamaUrl();
     const response = await fetch(`${base}/api/show`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -189,8 +190,11 @@ export function recommendedAutoProfile(
   const effectiveOutputCeiling = minPositive(limits?.output_limit, known?.output_limit);
 
   if (providerGroup === 'local') {
-    const context = effectiveContextCeiling !== null ? Math.min(4096, effectiveContextCeiling) : 4096;
-    const output = Math.min(512, Math.floor(context / 2), effectiveOutputCeiling ?? 512);
+    // 8192 matches the Ollama default used by study calls; stay at 4096 when the model limit is unknown.
+    const context = effectiveContextCeiling !== null ? Math.min(8192, effectiveContextCeiling) : 4096;
+    // 512 tokens cut off Chinese answers in JSON form; allow more once the window has room.
+    const target = context >= 8192 ? 1024 : 512;
+    const output = Math.min(target, Math.floor(context / 2), effectiveOutputCeiling ?? target);
     return {
       context,
       output,
@@ -294,10 +298,15 @@ export function resolveRuntime(
   };
 }
 
-// shortcut: UTF-8 bytes overestimate typical token counts but cannot prove a provider's template/tokenizer size; use provider tokenization when exposed.
+// shortcut: tokenizers stay unknown, so a token budget is converted to UTF-8 bytes with a conservative ratio.
+// Qwen/GPT/Claude/Gemini tokenizers average about 3–4.5 bytes per token for CJK (3 bytes per character) and English;
+// 2.5 keeps a margin for code, digits and JSON escapes. Comparing raw bytes to tokens used only ~20–25% of a 4K window for Chinese.
+export const BYTES_PER_TOKEN_ESTIMATE = 2.5;
+
 export function inputByteBudget(context: number, output: number, inputLimit?: number | null): number {
   const reserved = Math.max(256, Math.ceil(context * 0.1));
-  return Math.max(0, Math.min(context - output, inputLimit ?? context) - reserved);
+  const tokens = Math.max(0, Math.min(context - output, inputLimit ?? context) - reserved);
+  return Math.floor(tokens * BYTES_PER_TOKEN_ESTIMATE);
 }
 
 export function requestByteEstimate(messages: Array<{ role: string; content: string }>, schema: unknown): number {

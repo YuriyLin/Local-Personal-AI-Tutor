@@ -229,7 +229,44 @@ divider.addEventListener("keydown", event => {
 
 /* Center Reader Direct Drag & Drop Upload */
 let readerDropDepth = 0;
+const initialDropzoneClone = $("reader-dropzone")?.cloneNode(true) || null;
 function readerDropzone() { return $("reader-dropzone"); }
+
+window.clearActiveReader = () => {
+  reader.sequence++;
+  reader.loading?.destroy().catch(() => {});
+  reader.loading = null;
+  reader.doc = null;
+  reader.target = null;
+  reader.page = 1;
+  reader.total = 1;
+  reader.unmapped = false;
+  state.document = null;
+  state.selected = null;
+  if (typeof window.syncWorkspaceLabels === "function") window.syncWorkspaceLabels();
+  else $("doc-title").textContent = tr("課程閱讀器");
+  $("view-switch").hidden = true;
+  $("page-controls").hidden = true;
+  $("reader-actions").hidden = true;
+  $("unmapped-page").hidden = true;
+  $("source-link").hidden = true;
+  $("reader-notes").hidden = true;
+  if ($("reader-quiz")) $("reader-quiz").hidden = true;
+  if ($("note-insert-page")) $("note-insert-page").hidden = true;
+  if (initialDropzoneClone) {
+    readRoot.replaceChildren(initialDropzoneClone.cloneNode(true));
+  } else {
+    readRoot.replaceChildren();
+  }
+  document.querySelectorAll(".doc-link").forEach(n => n.setAttribute("aria-current", "false"));
+  try {
+    if (new URLSearchParams(location.search).has("document")) {
+      history.replaceState(history.state, "", "/");
+    }
+  } catch { /* ignore */ }
+  if (typeof renderPromptChips === "function") renderPromptChips();
+  if (typeof window.onReaderContextChange === "function") window.onReaderContextChange();
+};
 readRoot.addEventListener("dragenter", event => {
   const zone = readerDropzone();
   if (!zone || !event.dataTransfer?.types?.includes("Files")) return;

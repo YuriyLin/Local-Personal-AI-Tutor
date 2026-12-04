@@ -1,6 +1,180 @@
 "use strict";
 
 const uiStrings = Object.fromEntries(`
+AI CUP 階段|AI CUP stage
+階段未標記|No stage
+任務理解|Task
+資料處理|Data
+模型建立|Modeling
+結果提交|Submission
+檢討改進|Review
+時間未記錄|Time not recorded
+BIIBO 智慧排程|BIIBO Smart Schedule
+錯題複習建議|Weakness Review Plan
+產生複習建議|Generate review suggestions
+重新產生|Regenerate
+儲存成個人筆記|Save to Personal Notes
+已儲存至個人筆記|Saved to Personal Notes
+正在儲存筆記…|Saving note…
+新增複習事件|Add review event
+已新增複習事件|Review event added
+複習弱點|Review weak topics
+建立專案|New Project
+全部|All
+專案|Projects
+專案 / 競賽|Project / Competition
+切換空間|Switch workspace
+課綱與專案總覽|Syllabus & Project Overview
+專案資料|Project Materials
+文件閱讀器|Document Reader
+匯入專案資料|Import project materials
+複製|Copy
+已複製|Copied
+複製程式碼|Copy code
+參考來源與檢索詳情|Sources & retrieval details
+引用原文|Cited excerpts
+想看更具體的方法與排查步驟（Tier 2）|Show more specific method and debugging steps (Tier 2)
+請提供少量關鍵程式碼骨架提示（Tier 3）|Show a brief key code skeleton hint (Tier 3)
+MinerU 文件解析與圖片 OCR|MinerU Document Parsing & Image OCR
+選用|Optional
+本機 MinerU 用於高精準 PDF 排版／表格／公式解析，以及課綱截圖的圖片 OCR。未啟用時，PDF 會自動改用內建 PDF.js，圖片課綱可改用純文字匯入。|Local MinerU handles high-accuracy PDF layout, tables, equations, and image OCR for syllabus screenshots. When disabled, PDFs fall back to built-in PDF.js and syllabus images can use plain text.
+本機服務位址（Base URL）|Local service URL (Base URL)
+僅支援本機 HTTP 位址（如 http://127.0.0.1:8000）；留空則沿用預設或環境變數 AITA_MINERU_URL。|Local HTTP loopback URLs only (e.g. http://127.0.0.1:8000); leave blank to use default or AITA_MINERU_URL.
+改用純文字繼續|Continue with plain text
+前往設定 MinerU|Configure MinerU
+無法連線至本機 MinerU，請確認服務已啟動且位址為本機 HTTP 位址。|Could not connect to local MinerU. Check that the service is running at a local HTTP URL.
+確認操作？|Confirm action?
+確定移除|Remove
+移除課程規劃？|Remove course plan?
+移除專案規劃？|Remove project plan?
+刪除分類？|Delete category?
+重新命名專案|Rename project
+刪除課程|Delete course
+刪除專案|Delete project
+已移除課程規劃|Course plan removed
+已移除專案規劃|Project plan removed
+官方規範|Official
+官方|Official
+參考|Ref
+設為官方規範來源|Mark as official rules source
+取消官方規範標記|Unmark official rules source
+設為官方規範來源（優先納入規定／評分查詢）|Mark as official rules source (prioritized in policy/grading queries)
+設為官方參考來源|Mark as official reference
+取消官方參考標記|Unmark official reference
+已設為官方參考來源|Marked as official reference
+已取消官方參考標記|Unmarked official reference
+重新命名教材|Rename material
+教材名稱|Material name
+請輸入教材名稱。|Enter a material name.
+已重新命名|Renamed
+移動與編輯概述|Move & edit summary
+刪除教材|Delete material
+已刪除教材|Material deleted
+重新命名|Rename
+刪除|Delete
+專案總覽|Project overview
+新增里程碑|Add milestone
+編輯備註|Edit notes
+儲存備註|Save notes
+已更新備註|Notes updated
+輸入考試範圍、準備提醒或專案備註…|Enter exam scope, prep reminders, or milestone notes…
+新增專案里程碑|Add project milestone
+里程碑名稱|Milestone title
+截止日期|Due date
+備註說明（選填）|Notes (optional)
+＋ 建立專案|+ New Project
+階段與分類|Stages & Categories
+課程（週次課綱）|Course (Weekly Syllabus)
+專案（資料夾與里程碑）|Project (Folders & Milestones)
+空間類型|Workspace type
+空間類型篩選|Filter by workspace type
+卡片橫向捲動控制|Scroll cards horizontally
+向左捲動卡片|Scroll cards left
+向右捲動卡片|Scroll cards right
+排程範圍|Schedule scope
+起始日期|Start date
+排程視窗|Time horizon
+未來 7 天|Next 7 days
+未來 14 天|Next 14 days
+未來 21 天|Next 21 days
+未來 30 天|Next 30 days
+每日任務上限|Daily task limit
+每日 1 項|1 task / day
+每日 2 項|2 tasks / day
+每日 3 項|3 tasks / day
+每日 4 項|4 tasks / day
+每日 5 項|5 tasks / day
+偏好學習時段|Preferred time
+設為全天待辦|Set all-day
+排程考量目標|Planning goals
+即將到期的考試與專案里程碑倒推|Backward plan upcoming exams & project milestones
+課程缺漏講義預習|Preview missing course lecture slides
+專案資料閱讀與階段推進|Read project materials & advance stages
+測驗歷史弱點補強|Reinforce quiz weaknesses
+使用 AI 細化執行步驟（離線自動降級為規則引擎）|Refine action steps with AI (falls back to rule engine offline)
+取代本次課程中未修改的智慧排程（保留手動、已編輯與已完成事件）|Replace untouched smart tasks for these courses (keeps manual, edited and completed events)
+生成排程預覽|Generate preview
+清除已套用智慧排程|Clear smart tasks
+一鍵套用至月行事曆|Apply to calendar
+套用競賽專案模板|Use Competition Template
+套用開發／專題模板|Use Dev / Capstone Template
+＋ 新增自訂分類|+ Add custom folder
+＋ 新增專案分類|+ Add project category
+選擇文檔資料夾|Choose folder
+歸入分類|Target category
+空間色標|Workspace color
+專案名稱|Project name
+專案說明／目標（選填）|Project summary / goals (optional)
+關鍵里程碑（選填，同步寫入月行事曆）|Key milestones (optional, synced to calendar)
+設定專案階段或知識分類資料夾；勾選「官方規範」時，放入該分類的檔案將優先用於規定與評分查詢。刪除分類時，既有檔案將自動退回專案根目錄保存。|Configure project stage or topic folders; files placed in folders marked "Official" are prioritized for rule & grading queries. Deleting a category moves existing files safely back to the project root.
+初始資料匯入（選填）|Initial materials import (optional)
+選擇多個檔案或拖曳檔案／資料夾至此|Choose files or drag files / folder here
+建立競賽、期末專題或研究專案空間，設定階段分類、官方規範與里程碑，並可批次匯入文檔或整個資料夾。|Create a competition, capstone, or research project space with stage folders, official rules, milestones, and batch file or folder import.
+整合考試倒推、專案進度、講義缺口與錯題弱點，自動平衡每日負載並可微調寫入月行事曆。|Combine exam backward planning, project stages, slide gaps, and quiz weaknesses into an editable, load-balanced schedule.
+還沒有建立任何課程或專案|No courses or projects yet
+匯入課綱 PDF／截圖讓 BIIBO 自動規劃週次課程，或直接建立競賽／專題專案空間。|Import a syllabus PDF or screenshot to plan a weekly course, or create a project workspace with custom categories and milestones.
+使用助教設定中的模型出題。測驗可查看提示與原文，結果會儲存在本機。|Questions use the model selected in Tutor Settings. You can view hints and sources, and results are saved on this device.
+請先在設定選擇 Ollama 模型。|Select an Ollama model in Settings first.
+這道錯題已無法讀取，請從測驗紀錄重新選取。|This missed question is no longer available.
+這份測驗的原始教材已無法讀取。|The material for this quiz is no longer available.
+找不到這份教材待加強的觀念，請重新整理測驗紀錄。|Could not find an active learning gap for this material. Refresh quiz history and try again.
+請指定要清除紀錄的教材。|Specify the material whose quiz history should be cleared.
+找不到這份教材待加強的觀念。|Could not find an active learning gap for this material.
+課後自測分頁|Self-test quiz tabs
+選擇課程|Select course
+已選取一道錯題供提問|One missed question selected
+取消選取|Clear selection
+測驗紀錄|Quiz history
+開始測驗|Start quiz
+弱點與測驗紀錄|Weaknesses & quiz history
+我的弱點追蹤|My learning gaps
+目前沒有待加強的弱點，繼續保持！|No learning gaps to review right now. Keep it up!
+尚無常見誤區說明。|No common pitfall noted.
+針對弱點出 3 題|Quiz this concept (3 questions)
+標記已掌握|Mark as mastered
+清除全部紀錄|Clear all history
+確定刪除|Confirm delete
+取消|Cancel
+整份測驗|Full Doc
+弱點強化|Weakness Drill
+確定清除這份教材的全部測驗紀錄？此操作無法復原。|Clear all quiz history for this material? This cannot be undone.
+已清除這份教材的測驗紀錄。|Quiz history for this material was cleared.
+正在讀取測驗紀錄…|Loading quiz history…
+正在儲存測驗結果…|Saving quiz results…
+目前後端版本缺少測驗紀錄功能，請重新啟動 BIIBO 後端。|This server version does not support quiz history. Restart the BIIBO backend.
+這份測驗已失效，請重新出題。|This quiz has expired. Generate a new quiz to continue.
+暫時無法儲存測驗紀錄，請再按一次查看結果。|Could not save the quiz yet. Select View results to retry.
+請先完成所有題目。|Please answer every question.
+請引導我理解這題以及錯誤的原因。|Help me understand this question and where I went wrong.
+可逐題複習錯題，或加入個人筆記。|Review each missed question or add it to your notes.
+這輪測驗全部答對。|You answered every question correctly.
+常見誤區|Common pitfall
+尚無測驗紀錄。|No quiz history yet.
+針對這題問助教|Ask about this question
+刪除此紀錄|Delete quiz
+確定刪除此測驗紀錄？|Delete this quiz history?
+你的答案|Your answer
+正確答案|Correct answer
 個人課程助教|Personal course tutor
 跳到教材|Skip to the material
 教材庫|Library
@@ -32,6 +206,7 @@ PDF 實體頁碼|Physical PDF page
 上一頁|Previous page
 下一頁|Next page
 頁碼待核|Unmapped pages
+查證提醒|Verification notes
 問這一頁|Ask about this page
 問這份教材|Ask about this material
 開啟原始 PDF ↗|Open original PDF ↗
@@ -82,7 +257,11 @@ MinerU 解析 ZIP（選填，搭配單一 PDF）|MinerU ZIP (optional, with one 
 Ollama 模型|Ollama model
 重新偵測|Refresh models
 教材檢索|Retrieval
-語意檢索 · BGE-M3|Semantic · BGE-M3
+每次最多選取 100 筆對話及 100 筆參考紀錄，請分批操作。|Select at most 100 conversations and 100 reference records per operation. Please use multiple batches.
+新課程最多可包含 48 個單元。|A new course can contain at most 48 units.
+更新課程最多可包含 60 個單元。|A course update can contain at most 60 units.
+語意檢索|Semantic
+AITA_DENSE_MIN_SIMILARITY 須為 -1 至 1 的數值，本次改用 TF-IDF。|AITA_DENSE_MIN_SIMILARITY must be a number from -1 to 1; using TF-IDF for this request.
 混合檢索 · RRF|Hybrid · RRF
 預設教學方式|Default teaching mode
 回應語言|Response language
@@ -206,6 +385,9 @@ BIIBO 助教|BIIBO Tutor
 收合／展開右側欄|Toggle right sidebar
 無法連線到伺服器，請確認網路與本機服務是否正常運作。|Cannot reach the server. Please check your network or local service.
 目前尚未連線到本機 Ollama 服務，請確認 Ollama 已啟動後再試。|Local Ollama service is not connected. Please start Ollama and try again.
+無法產生預習內容，請檢查所選模型及課程資料後再試。|Could not generate the preview. Check the selected model and course material, then try again.
+無法產生筆記，請檢查所選模型及教材後再試。|Could not generate notes. Check the selected model and material, then try again.
+無法產生測驗，請檢查所選模型及教材後再試。|Could not generate the quiz. Check the selected model and material, then try again.
 無法連線至本機 Ollama 服務，請確認 Ollama 已啟動後再點擊重新偵測。|Cannot connect to local Ollama. Please make sure Ollama is running and try refreshing.
 目前無法取得本機 Ollama 模型清單，請確認本機服務已啟動。|Unable to load local Ollama models. Please check that Ollama is running.
 服務暫時忙碌或無法連線，請稍後再試。|The service is temporarily unavailable. Please try again shortly.
@@ -493,7 +675,27 @@ AI 模型引擎|AI model engine
 平衡 0.2|Balanced 0.2
 彈性 0.5|Flexible 0.5
 重建切塊與向量索引|Rebuild chunks & vector index
-實際生效參數依模型與供應商為準；本機 CLI 自行控制輸出長度與溫度。|Effective parameters depend on the model and provider; local CLIs manage output length and temperature.
+此處參數用於助教問答；課綱、筆記及測驗使用各自的生成參數。實際生效參數依模型與供應商為準；本機 CLI 自行控制輸出長度與溫度。|These controls apply to tutor answers; syllabus planning, notes, and quizzes use their own generation settings. Effective parameters depend on the model and provider; local CLIs manage output length and temperature.
+Tier 1 · 方向引導|Tier 1 · Directional Guidance
+Tier 2 · 方法建議|Tier 2 · Method Suggestions
+Tier 3 · 少量程式碼|Tier 3 · Minimal Code Snippet
+Output Check ✓ 合規|Output Check ✓ Compliant
+Output Check ↺ 已自動攔截並重寫|Output Check ↺ Auto-intercepted & Rewritten
+Output Check ⚠ 已移除違規程式碼|Output Check ⚠ Violating Code Removed
+查看 Output Check 攔截細節|View Output Check interception details
+需要更多提示 → Tier 2 方法建議|Need more hints → Tier 2 Method Suggestions
+需要程式片段 → Tier 3 少量範例|Need a code snippet → Tier 3 Minimal Example
+已達最高提示層級 (Tier 3)|Maximum hint tier reached (Tier 3)
+自動重試次數|Auto-retries used
+有效程式行數|Effective code lines
+此層級不允許出現程式碼區塊|Code blocks are not allowed at this hint tier
+程式碼片段超過允許行數上限|Code snippet exceeds maximum allowed lines
+偵測到完整函式實作|Complete function implementation detected
+偵測到完整腳本或訓練主流程|Full script or main training flow detected
+code_block_not_allowed|Code blocks are not allowed at this hint tier
+code_lines_exceeded|Code snippet exceeds maximum allowed lines
+complete_function_detected|Complete function implementation detected
+full_script_detected|Full script or main training flow detected
 `.trim().split("\n").map(line => line.split("|")));
 
 let interfaceLanguage;

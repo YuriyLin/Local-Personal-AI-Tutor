@@ -17,7 +17,7 @@ const tempRoot = fs.realpathSync(os.tmpdir());
 const sandbox = fs.mkdtempSync(path.join(tempRoot, 'biibo-suite-'));
 try {
   const result = spawnSync(process.execPath, [cli, '--test', ...tests], {
-    cwd: sandbox, stdio: 'inherit', env: { ...process.env, BIIBO_SUITE_ROOT: sandbox },
+    cwd: sandbox, stdio: 'inherit', env: { ...process.env, AITA_EMBED_MODEL: 'bge-m3', AITA_DENSE_MIN_SIMILARITY: '0.48', BIIBO_SUITE_ROOT: sandbox },
   });
   if (result.error) throw result.error;
   process.exitCode = result.status ?? 1;

@@ -75,17 +75,33 @@
         </div>
         <div id="courses-header-actions" class="courses-header-actions" hidden>
           <button type="button" id="courses-import-syllabus" class="primary">＋ 匯入課綱</button>
+          <button type="button" id="courses-create-project-btn" class="ghost-btn">＋ 建立專案</button>
           <button type="button" id="courses-create-btn" class="ghost-btn">＋ 手動新增課程</button>
         </div>
       </div>
     </header>
     <section class="courses-overview-section" aria-label="課程總覽">
-      <div id="courses-grid" class="courses-grid"></div>
+      <div id="courses-controls" class="courses-controls" hidden>
+        <div id="courses-type-filters" class="courses-type-filters" role="group" aria-label="空間類型篩選">
+          <button type="button" class="courses-filter-btn" data-course-filter="all" aria-pressed="true"><span class="courses-filter-label">全部</span> <span class="courses-filter-count" data-filter-count="all">0</span></button>
+          <button type="button" class="courses-filter-btn" data-course-filter="course" aria-pressed="false"><span class="courses-filter-label">課程</span> <span class="courses-filter-count" data-filter-count="course">0</span></button>
+          <button type="button" class="courses-filter-btn" data-course-filter="project" aria-pressed="false"><span class="courses-filter-label">專案</span> <span class="courses-filter-count" data-filter-count="project">0</span></button>
+        </div>
+        <div class="courses-scroll-controls" aria-label="卡片橫向捲動控制">
+          <button type="button" id="courses-scroll-prev" class="cal-nav-btn courses-scroll-btn" aria-label="向左捲動卡片" disabled>‹</button>
+          <button type="button" id="courses-scroll-next" class="cal-nav-btn courses-scroll-btn" aria-label="向右捲動卡片" disabled>›</button>
+        </div>
+      </div>
+      <div id="courses-carousel" class="courses-carousel">
+        <div id="courses-grid" class="courses-grid"></div>
+      </div>
+      <div id="courses-filtered-empty" class="courses-filtered-empty" hidden></div>
       <div id="courses-empty" class="courses-empty" hidden>
-        <h3>還沒有建立任何課程</h3>
-        <p>匯入課綱 PDF／截圖讓 BIIBO 自動辨識上課星期與每週單元，或直接手動建立一門新課程。</p>
+        <h3>還沒有建立任何課程或專案</h3>
+        <p>匯入課綱 PDF／截圖讓 BIIBO 自動規劃週次課程，或直接建立競賽／專題專案空間。</p>
         <div class="courses-empty-actions">
           <button type="button" id="courses-empty-import" class="primary">＋ 匯入課綱</button>
+          <button type="button" id="courses-empty-project" class="ghost-btn">＋ 建立專案</button>
           <button type="button" id="courses-empty-create" class="ghost-btn">＋ 手動新增課程</button>
         </div>
       </div>
@@ -100,10 +116,12 @@
               <button type="button" id="cal-next-month" class="cal-nav-btn" aria-label="下個月">›</button>
               <button type="button" id="cal-today-btn" class="ghost-btn cal-today-btn">今天</button>
             </div>
-            <div id="cal-type-filters" class="cal-type-filters" role="group" aria-label="事件類型篩選"></div>
+            <div class="calendar-toolbar-right">
+              <div id="cal-type-filters" class="cal-type-filters" role="group" aria-label="事件類型篩選"></div>
+              <button type="button" id="cal-toolbar-smart-btn" class="cal-smart-trigger">BIIBO 智慧排程</button>
+            </div>
           </div>
           <div id="cal-course-filters" class="cal-course-filters" role="group" aria-label="課程色標篩選"></div>
-          <div id="cal-anchor-notice" class="cal-anchor-notice" hidden></div>
           <div id="cal-weekdays" class="calendar-weekdays" aria-hidden="true"></div>
           <div id="cal-grid" class="calendar-grid" role="grid" aria-labelledby="cal-month-title"></div>
         </div>
@@ -113,7 +131,7 @@
               <p id="cal-day-weekday" class="cal-day-weekday"></p>
               <h3 id="cal-day-title" class="cal-day-title"></h3>
             </div>
-            <button type="button" id="cal-add-event-btn" class="primary cal-add-event-btn">＋ 新增事件</button>
+            <div class="cal-day-panel-actions"><button type="button" id="cal-add-event-btn" class="primary cal-add-event-btn">＋ 新增事件</button></div>
           </div>
           <div id="cal-day-items" class="cal-day-items"></div>
         </aside>
@@ -136,10 +154,10 @@
         <button type="button" id="import-open" class="primary">＋ 匯入</button>
       </div>
       <div id="jobs" aria-live="polite"></div>
-      <section id="syllabus-panel" class="syllabus-panel" aria-label="課綱規劃" hidden>
-        <div id="syllabus-course-controls" class="syllabus-course-controls" hidden>
-          <select id="active-course" aria-label="切換課程"></select>
-        </div>
+      <div id="syllabus-course-controls" class="syllabus-course-controls" hidden>
+        <select id="active-course" aria-label="切換空間"></select>
+      </div>
+      <section id="syllabus-panel" class="syllabus-panel" aria-label="課綱與專案總覽" hidden>
         <div id="syllabus-content"></div>
       </section>
       <div id="materials" tabindex="-1"></div>
@@ -308,6 +326,7 @@
             <div class="prompt-chips" id="prompt-chips" role="group" aria-label="建議提問"></div>
           </div>
         </div>
+        <div id="quiz-question-context" hidden><span>已選取一道錯題供提問</span> <button type="button" id="quiz-question-clear">取消選取</button></div>
         <form id="ask">
           <div id="selection" hidden><span id="selection-text"></span><button type="button" id="clear-selection">取消選取</button></div>
           <div class="ask-input-shell">
@@ -321,6 +340,10 @@
               <div class="mode-wrap">
                 <label for="search-scope" class="visually-hidden">教材搜尋範圍</label>
                 <select id="search-scope" aria-label="教材搜尋範圍"><option value="course">目前課程</option><option value="all">全部教材</option></select>
+              </div>
+              <div class="mode-wrap">
+                <label for="stage" class="visually-hidden">AI CUP 階段</label>
+                <select id="stage" aria-label="AI CUP 階段"><option value="">階段未標記</option><option value="task">任務理解</option><option value="data">資料處理</option><option value="modeling">模型建立</option><option value="submission">結果提交</option><option value="review">檢討改進</option></select>
               </div>
               <button class="primary" id="send">送出問題 →</button>
             </div>
@@ -461,6 +484,7 @@
     <div class="intake-tabs" role="tablist" aria-label="匯入類型">
       <button type="button" id="intake-material-tab" role="tab" aria-selected="true" aria-controls="intake-material">匯入教材</button>
       <button type="button" id="intake-syllabus-tab" role="tab" aria-selected="false" aria-controls="intake-syllabus" tabindex="-1">課綱規劃</button>
+      <button type="button" id="intake-project-tab" role="tab" aria-selected="false" aria-controls="intake-project" tabindex="-1">建立專案</button>
     </div>
     <section id="intake-material" role="tabpanel" aria-labelledby="intake-material-tab">
     <form id="import-form">
@@ -518,6 +542,13 @@
         </div>
         <button type="button" id="syllabus-preview-clear" class="syllabus-preview-clear">移除圖片</button>
       </div>
+      <div id="syllabus-ocr-fallback" class="syllabus-ocr-fallback" role="status" hidden>
+        <p id="syllabus-ocr-fallback-msg" class="syllabus-ocr-fallback-msg"></p>
+        <div class="syllabus-ocr-fallback-actions">
+          <button type="button" id="syllabus-use-text-fallback" class="settings-inline-btn">改用純文字繼續</button>
+          <button type="button" id="syllabus-open-mineru-settings" class="settings-inline-btn">前往設定 MinerU</button>
+        </div>
+      </div>
       <div id="syllabus-stages" class="syllabus-stages" hidden>
         <ol class="syllabus-stage-list">
           <li data-stage="1">讀取課綱內容（支援 PDF、截圖與純文字）</li>
@@ -534,6 +565,74 @@
       <div class="actions">
         <button type="button" data-close>關閉</button>
         <button type="submit" id="syllabus-submit" class="primary">開始 AI 規劃</button>
+      </div>
+    </form>
+    </section>
+    <section id="intake-project" role="tabpanel" aria-labelledby="intake-project-tab" hidden>
+    <form id="project-create-form" class="project-create-form">
+      <p class="dialog-lead">建立競賽、期末專題或研究專案空間，設定階段分類、官方規範與里程碑，並可批次匯入文檔或整個資料夾。</p>
+      <div class="project-form-row">
+        <div class="ce-field project-title-field">
+          <label for="project-title">專案名稱</label>
+          <input id="project-title" type="text" required maxlength="80" placeholder="例如：AI CUP 2026 太陽能板瑕疵檢測">
+        </div>
+        <div class="ce-field">
+          <span class="ce-field-label">空間色標</span>
+          <div id="project-color-grid" class="ce-color-grid is-compact" role="radiogroup" aria-label="專案色標"></div>
+        </div>
+      </div>
+      <label for="project-summary">專案說明／目標（選填）</label>
+      <textarea id="project-summary" rows="2" maxlength="320" placeholder="簡述研究目標、競賽指標或背景脈絡，將同步寫入專案總覽筆記…"></textarea>
+      <div class="project-section-block">
+        <div class="project-section-head">
+          <span class="ce-field-label">結構模板與資料分類</span>
+          <div class="project-tpl-actions">
+            <button type="button" id="project-tpl-competition" class="ghost-btn project-tpl-btn">套用競賽專案模板</button>
+            <button type="button" id="project-tpl-dev" class="ghost-btn project-tpl-btn">套用開發／專題模板</button>
+          </div>
+        </div>
+        <div id="project-stages-list" class="project-stages-list"></div>
+        <button type="button" id="project-add-stage" class="ghost-btn ce-add-row-btn">＋ 新增自訂分類</button>
+      </div>
+      <div class="project-section-block">
+        <div class="project-section-head">
+          <span class="ce-field-label">關鍵里程碑（選填，同步寫入月行事曆）</span>
+        </div>
+        <div id="project-milestones-list" class="project-milestones-list"></div>
+        <button type="button" id="project-add-milestone" class="ghost-btn ce-add-row-btn">＋ 新增里程碑</button>
+      </div>
+      <div class="project-section-block">
+        <span class="ce-field-label">初始資料匯入（選填）</span>
+        <div class="project-import-tools">
+          <label class="file-picker project-dropzone" id="project-dropzone" for="project-files">
+            <input id="project-files" class="file-picker-input" type="file" accept=".pdf,.md,.txt" multiple>
+            <span class="file-picker-icon" aria-hidden="true">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4"/><path d="m7 9 5-5 5 5"/><path d="M20 16.5V19a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-2.5"/></svg>
+            </span>
+            <span class="file-picker-body">
+              <span class="file-picker-action">選擇多個檔案或拖曳檔案／資料夾至此</span>
+              <span class="file-picker-meta" id="project-files-summary">支援 PDF、Markdown、TXT</span>
+            </span>
+          </label>
+          <input id="project-folder-files" type="file" webkitdirectory directory multiple hidden>
+          <div class="project-import-row">
+            <button type="button" id="project-pick-folder" class="ghost-btn project-folder-btn">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M3 6a2 2 0 0 1 2-2h4.6a2 2 0 0 1 1.6.8l1.2 1.6a2 2 0 0 0 1.6.8H19a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>
+              </svg>
+              <span>選擇文檔資料夾</span>
+            </button>
+            <div class="project-target-wrap">
+              <label for="project-target-stage">歸入分類</label>
+              <select id="project-target-stage"></select>
+            </div>
+          </div>
+        </div>
+      </div>
+      <p id="project-status" role="status"></p>
+      <div class="actions">
+        <button type="button" data-close>關閉</button>
+        <button type="submit" id="project-submit" class="primary">建立專案</button>
       </div>
     </form>
     </section>
@@ -587,7 +686,7 @@
       <div class="settings-prefs-grid">
         <div class="settings-field">
           <label for="retriever">教材檢索</label>
-          <select id="retriever"><option value="tfidf">TF-IDF</option><option value="dense">語意檢索 · BGE-M3</option><option value="hybrid">混合檢索 · RRF</option></select>
+          <select id="retriever"><option value="tfidf">TF-IDF</option><option value="dense">語意檢索</option><option value="hybrid">混合檢索 · RRF</option></select>
         </div>
         <div class="settings-field">
           <label for="preferred-mode">預設教學方式</label>
@@ -598,6 +697,19 @@
           <select id="response-language"><option value="zh-Hant">繁體中文</option><option value="en">English</option></select>
         </div>
       </div>
+      <details id="mineru-settings-section" class="settings-section runtime-settings-box mineru-settings-section">
+        <summary class="runtime-summary mineru-summary"><span>MinerU 文件解析與圖片 OCR</span><span class="settings-optional-tag">選用</span></summary>
+        <div class="mineru-settings-body">
+          <p class="engine-hint mineru-desc">本機 MinerU 用於高精準 PDF 排版／表格／公式解析，以及課綱截圖的圖片 OCR。未啟用時，PDF 會自動改用內建 PDF.js，圖片課綱可改用純文字匯入。</p>
+          <label for="mineru-url">本機服務位址（Base URL）</label>
+          <div class="field-action">
+            <input id="mineru-url" type="url" maxlength="200" spellcheck="false" autocomplete="off" placeholder="http://127.0.0.1:8000">
+            <button type="button" id="test-mineru">測試連線</button>
+          </div>
+          <p class="mineru-subnote">僅支援本機 HTTP 位址（如 http://127.0.0.1:8000）；留空則沿用預設或環境變數 AITA_MINERU_URL。</p>
+          <p id="mineru-status" class="mineru-status" role="status"></p>
+        </div>
+      </details>
       <details id="runtime-settings" class="settings-section runtime-settings-box">
         <summary class="runtime-summary">進階 AI 設定</summary>
         <div class="runtime-mode-row">
@@ -674,7 +786,7 @@
             <button type="button" id="rebuild-index-btn" class="settings-inline-btn">重建切塊與向量索引</button>
           </div>
           <p id="runtime-index-status" class="runtime-subnote" role="status"></p>
-          <p class="runtime-footnote">實際生效參數依模型與供應商為準；本機 CLI 自行控制輸出長度與溫度。</p>
+          <p class="runtime-footnote">此處參數用於助教問答；課綱、筆記及測驗使用各自的生成參數。實際生效參數依模型與供應商為準；本機 CLI 自行控制輸出長度與溫度。</p>
         </div>
       </details>
       <p id="settings-status" role="status"></p>
@@ -723,7 +835,9 @@
     <label for="folder-kind">所屬區塊</label>
     <select id="folder-kind"><option value="course">課程教材</option><option value="personal">個人筆記</option></select>
     <label for="folder-name">分類名稱</label><input id="folder-name" required maxlength="80">
-    <label for="folder-parent">上層分類</label><select id="folder-parent"></select><p id="folder-status" role="status"></p>
+    <label for="folder-parent">上層分類</label><select id="folder-parent"></select>
+    <label id="folder-official-wrap" class="checkbox-row"><input id="folder-official" type="checkbox"> <span>設為官方規範來源（優先納入規定／評分查詢）</span></label>
+    <p id="folder-status" role="status"></p>
     <div class="actions"><button type="button" data-close>關閉</button><button class="primary">新增</button></div>
   </form></dialog>
   <dialog id="rename-folder-dialog" aria-labelledby="rename-folder-title"><form id="rename-folder-form">
@@ -733,12 +847,29 @@
     <p id="rename-folder-status" role="status"></p>
     <div class="actions"><button type="button" data-close>關閉</button><button class="primary">儲存</button></div>
   </form></dialog>
+  <dialog id="rename-doc-dialog" aria-labelledby="rename-doc-title"><form id="rename-doc-form">
+    <div class="dialog-head"><h2 id="rename-doc-title">重新命名教材</h2></div>
+    <label for="rename-doc-name">教材名稱</label>
+    <input id="rename-doc-name" required maxlength="160">
+    <p id="rename-doc-status" role="status"></p>
+    <div class="actions"><button type="button" data-close>關閉</button><button class="primary">儲存</button></div>
+  </form></dialog>
   <dialog id="edit-course-dialog" aria-labelledby="edit-course-title"><form id="edit-course-form">
     <div class="dialog-head"><h2 id="edit-course-title">重新命名課程</h2></div>
-    <label for="edit-course-name">課程名稱</label><input id="edit-course-name" required maxlength="80">
+    <label for="edit-course-name" id="edit-course-label">課程名稱</label><input id="edit-course-name" required maxlength="80">
     <p id="edit-course-status" role="status"></p>
     <div class="actions"><button type="button" data-close>關閉</button><button class="primary">儲存</button></div>
   </form></dialog>
+  <dialog id="biibo-confirm-dialog" class="biibo-confirm-dialog" aria-labelledby="biibo-confirm-title" aria-describedby="biibo-confirm-desc">
+    <div class="biibo-confirm-shell">
+      <h2 id="biibo-confirm-title" class="biibo-confirm-title"></h2>
+      <p id="biibo-confirm-desc" class="biibo-confirm-desc"></p>
+      <div class="actions biibo-confirm-actions">
+        <button type="button" id="biibo-confirm-cancel">取消</button>
+        <button type="button" id="biibo-confirm-ok" class="biibo-confirm-danger">確定移除</button>
+      </div>
+    </div>
+  </dialog>
   <dialog id="move-folder-dialog" aria-labelledby="move-folder-title"><form id="move-folder-form">
     <div class="dialog-head"><h2 id="move-folder-title">移動分類</h2></div>
     <p id="move-folder-name"></p>
@@ -761,7 +892,11 @@
         </div>
         <button type="button" id="quiz-close-btn" class="quiz-close-icon" aria-label="關閉">×</button>
       </header>
-      <div id="quiz-setup" class="quiz-setup">
+      <div id="quiz-tabs" class="quiz-seg-group quiz-tabs" role="tablist" aria-label="課後自測分頁">
+        <button type="button" id="quiz-tab-setup" role="tab" aria-controls="quiz-setup" aria-selected="true">開始測驗</button>
+        <button type="button" id="quiz-tab-history" role="tab" aria-controls="quiz-history-panel" aria-selected="false" tabindex="-1">弱點與測驗紀錄</button>
+      </div>
+      <div id="quiz-setup" class="quiz-setup" role="tabpanel" aria-labelledby="quiz-tab-setup">
         <div class="quiz-setup-row">
           <div class="quiz-option-group">
             <span class="quiz-setup-label">測驗範圍</span>
@@ -778,12 +913,27 @@
             </div>
           </div>
         </div>
-        <p class="quiz-setup-hint">由 BIIBO 幫你出題，卡關可先看解題提示，並附上原文頁碼；中途跳回講義對照時會自動保留作答進度。</p>
+        <p class="quiz-setup-hint">使用助教設定中的模型出題。測驗可查看提示與原文，結果會儲存在本機。</p>
+        <p id="quiz-weak-hint" class="quiz-weak-hint" hidden></p>
         <p id="quiz-status" role="status"></p>
         <div class="actions">
           <button type="button" data-close>關閉</button>
           <button type="button" id="quiz-start-btn" class="primary">開始出題</button>
         </div>
+      </div>
+      <div id="quiz-history-panel" class="quiz-history-panel" role="tabpanel" aria-labelledby="quiz-tab-history" hidden>
+        <section aria-labelledby="quiz-active-title">
+          <div class="quiz-history-heading">
+            <h3 id="quiz-active-title">我的弱點追蹤</h3>
+            <button type="button" id="quiz-open-weakness-plan" class="ghost-btn quiz-weakness-plan-btn">錯題複習建議</button>
+          </div>
+          <div id="quiz-active-list" class="quiz-active-list"></div>
+        </section>
+        <section aria-labelledby="quiz-records-title">
+          <div class="quiz-history-heading"><h3 id="quiz-records-title">測驗紀錄</h3><button type="button" id="quiz-clear-history" hidden>清除全部紀錄</button></div>
+          <div id="quiz-history-list"></div>
+        </section>
+        <p id="quiz-history-status" role="status"></p>
       </div>
       <div id="quiz-loading" class="quiz-loading" hidden>
         <div class="quiz-loading-art" aria-hidden="true">
@@ -814,6 +964,7 @@
             <button type="button" id="quiz-clip-note">收入個人筆記</button>
           </div>
         </div>
+        <p id="quiz-submit-status" role="status"></p>
         <div class="quiz-stage-footer">
           <button type="button" id="quiz-reset-btn">重新設定</button>
           <button type="button" id="quiz-next-btn" class="primary" disabled>下一題 →</button>
@@ -831,15 +982,122 @@
         </div>
         <div class="quiz-summary-actions">
           <button type="button" id="quiz-mistakes-note">把錯題加入筆記</button>
-          <button type="button" id="quiz-ask-weak" class="primary">針對弱點問 BIIBO</button>
+          <button type="button" id="quiz-open-history">測驗紀錄</button>
           <button type="button" id="quiz-retry-btn">再測一次</button>
-        </div>
-        <div id="quiz-autoclose-bar" class="quiz-autoclose-bar">
-          <span id="quiz-autoclose-text"></span>
-          <button type="button" id="quiz-stay-btn">保持開啟</button>
         </div>
       </div>
     </div>
+  </dialog>
+  <dialog id="quiz-schedule-dialog" aria-labelledby="quiz-schedule-title">
+    <h2 id="quiz-schedule-title">錯題複習建議</h2>
+    <label for="quiz-schedule-course">選擇課程</label>
+    <select id="quiz-schedule-course"></select>
+    <div id="quiz-schedule-result" class="quiz-schedule-result" role="status"></div>
+    <p id="quiz-schedule-status" class="quiz-schedule-status" role="status"></p>
+    <div class="actions">
+      <button type="button" data-close>關閉</button>
+      <button type="button" id="quiz-schedule-event" hidden>新增複習事件</button>
+      <button type="button" id="quiz-schedule-run" class="primary">產生複習建議</button>
+      <button type="button" id="quiz-schedule-save-note" class="primary" hidden>儲存成個人筆記</button>
+    </div>
+  </dialog>
+  <dialog id="smart-schedule-dialog" class="smart-schedule-dialog" aria-labelledby="smart-schedule-title">
+    <div class="smart-schedule-shell">
+      <header class="ce-head">
+        <div>
+          <h2 id="smart-schedule-title">BIIBO 智慧排程</h2>
+          <p class="ce-sub">整合考試倒推、專案進度、講義缺口與錯題弱點，自動平衡每日負載並可微調寫入月行事曆。</p>
+        </div>
+        <button type="button" class="records-close" data-close aria-label="關閉"><span aria-hidden="true">×</span></button>
+      </header>
+      <div class="ss-body">
+        <div class="ss-config-grid">
+          <div class="ce-field">
+            <label for="ss-scope">排程範圍</label>
+            <select id="ss-scope"></select>
+          </div>
+          <div class="ce-field">
+            <label for="ss-start-date">起始日期</label>
+            <input id="ss-start-date" type="date" required>
+          </div>
+          <div class="ce-field">
+            <label for="ss-horizon">排程視窗</label>
+            <select id="ss-horizon">
+              <option value="7">未來 7 天</option>
+              <option value="14" selected>未來 14 天</option>
+              <option value="21">未來 21 天</option>
+              <option value="30">未來 30 天</option>
+            </select>
+          </div>
+          <div class="ce-field">
+            <label for="ss-daily-limit">每日任務上限</label>
+            <select id="ss-daily-limit">
+              <option value="1">每日 1 項</option>
+              <option value="2" selected>每日 2 項</option>
+              <option value="3">每日 3 項</option>
+              <option value="4">每日 4 項</option>
+              <option value="5">每日 5 項</option>
+            </select>
+          </div>
+          <div class="ce-field">
+            <label for="ss-preferred-time">偏好學習時段</label>
+            <div class="cal-time-wrap">
+              <input id="ss-preferred-time" type="time" value="19:00">
+              <button type="button" id="ss-time-clear" class="cal-time-clear" title="設為全天待辦" aria-label="設為全天待辦">×</button>
+            </div>
+          </div>
+        </div>
+        <div class="ss-goals-box">
+          <span class="ce-field-label">排程考量目標</span>
+          <div class="ss-goals-grid">
+            <label class="checkbox-row"><input id="ss-goal-deadlines" type="checkbox" checked> <span>即將到期的考試與專案里程碑倒推</span></label>
+            <label class="checkbox-row"><input id="ss-goal-gaps" type="checkbox" checked> <span>課程缺漏講義預習</span></label>
+            <label class="checkbox-row"><input id="ss-goal-projects" type="checkbox" checked> <span>專案資料閱讀與階段推進</span></label>
+            <label class="checkbox-row"><input id="ss-goal-weaknesses" type="checkbox" checked> <span>測驗歷史弱點補強</span></label>
+          </div>
+        </div>
+        <div class="ss-options-bar">
+          <div class="ss-option-checks">
+            <label class="checkbox-row"><input id="ss-use-ai" type="checkbox" checked> <span>使用 AI 細化執行步驟（離線自動降級為規則引擎）</span></label>
+            <label class="checkbox-row"><input id="ss-replace-existing" type="checkbox" checked> <span>取代本次課程中未修改的智慧排程（保留手動、已編輯與已完成事件）</span></label>
+          </div>
+          <button type="button" id="ss-generate-btn" class="primary">生成排程預覽</button>
+        </div>
+        <p id="ss-status" class="ce-status" role="status"></p>
+        <div id="ss-preview-wrap" class="ss-preview-wrap" hidden>
+          <div class="ss-preview-head">
+            <span id="ss-preview-meta" class="ss-preview-meta"></span>
+            <label class="checkbox-row ss-select-all"><input id="ss-select-all" type="checkbox" checked> <span>全選</span></label>
+          </div>
+          <div id="ss-preview-list" class="ss-preview-list"></div>
+        </div>
+      </div>
+      <footer class="ce-footer">
+        <div class="ce-footer-actions">
+          <button type="button" id="ss-clear-btn" class="ss-clear-btn" hidden>清除已套用智慧排程</button>
+          <div class="ce-footer-right">
+            <button type="button" data-close>關閉</button>
+            <button type="button" id="ss-apply-btn" class="primary" disabled>一鍵套用至月行事曆</button>
+          </div>
+        </div>
+      </footer>
+    </div>
+  </dialog>
+  <dialog id="project-milestone-dialog" class="calendar-event-dialog" aria-labelledby="pm-dialog-title">
+    <form id="project-milestone-form" class="cal-evt-form">
+      <div class="dialog-head"><h2 id="pm-dialog-title">新增專案里程碑</h2></div>
+      <label for="pm-title">里程碑名稱</label>
+      <input id="pm-title" type="text" required maxlength="80" placeholder="例如：繳交初賽預測結果、Final Demo">
+      <label for="pm-date">截止日期</label>
+      <input id="pm-date" type="date" required>
+      <label for="pm-notes">備註說明（選填）</label>
+      <textarea id="pm-notes" rows="2" maxlength="180" placeholder="補充繳交規格、評分指標或注意事項…"></textarea>
+      <p id="pm-status" role="status"></p>
+      <div class="actions">
+        <button type="button" data-close>取消</button>
+        <button type="submit" id="pm-save" class="primary">新增里程碑</button>
+      </div>
+    </form>
   </dialog>
   <dialog id="course-editor-dialog" class="course-editor-dialog" aria-labelledby="course-editor-title">
     <form id="course-editor-form" class="course-editor-shell">
@@ -850,31 +1108,36 @@
         </div>
         <button type="button" class="records-close" data-close aria-label="關閉"><span aria-hidden="true">×</span></button>
       </header>
+      <div id="ce-type-switch" class="ce-type-switch" role="group" aria-label="空間類型">
+        <button type="button" class="ce-type-btn" data-ce-type="course" aria-pressed="true">課程（週次課綱）</button>
+        <button type="button" class="ce-type-btn" data-ce-type="project" aria-pressed="false">專案（資料夾與里程碑）</button>
+      </div>
       <div class="ce-tabs" role="tablist" aria-label="課程編輯分頁">
         <button type="button" class="ce-tab" data-ce-tab="basic" role="tab" aria-selected="true">基本與排程</button>
         <button type="button" class="ce-tab" data-ce-tab="weeks" role="tab" aria-selected="false" tabindex="-1">每週單元</button>
+        <button type="button" class="ce-tab" data-ce-tab="stages" role="tab" aria-selected="false" tabindex="-1" hidden>階段與分類</button>
         <button type="button" class="ce-tab" data-ce-tab="exams" role="tab" aria-selected="false" tabindex="-1">考試與時程</button>
       </div>
       <div class="ce-body">
         <section id="ce-panel-basic" class="ce-panel" role="tabpanel">
           <div class="ce-field">
-            <label for="ce-title">課程名稱</label>
+            <label id="ce-title-label" for="ce-title">課程名稱</label>
             <input id="ce-title" type="text" required maxlength="80" placeholder="例如：資料科學導論">
           </div>
           <div class="ce-field">
-            <label for="ce-summary">課程簡介（選填）</label>
+            <label id="ce-summary-label" for="ce-summary">課程簡介（選填）</label>
             <textarea id="ce-summary" rows="2" maxlength="320" placeholder="簡述課程主題與評量重點…"></textarea>
           </div>
           <div class="ce-field">
-            <span class="ce-field-label">課程色標</span>
+            <span id="ce-color-label" class="ce-field-label">課程色標</span>
             <div id="ce-color-grid" class="ce-color-grid" role="radiogroup" aria-label="課程色標"></div>
           </div>
-          <div class="ce-field">
+          <div id="ce-weekdays-field" class="ce-field">
             <span class="ce-field-label">每週上課星期</span>
             <div id="ce-weekdays" class="ce-weekdays" role="group" aria-label="每週上課星期"></div>
           </div>
           <div class="ce-schedule-row">
-            <div class="ce-field">
+            <div id="ce-custom-start-field" class="ce-field">
               <div class="ce-field-head">
                 <label class="checkbox-row ce-override-toggle">
                   <input id="ce-use-custom-start" type="checkbox">
@@ -886,7 +1149,7 @@
             </div>
             <div class="ce-field">
               <div class="ce-field-head">
-                <label for="ce-location">教室／時間備註（選填）</label>
+                <label id="ce-location-label" for="ce-location">教室／時間備註（選填）</label>
               </div>
               <input id="ce-location" type="text" maxlength="80" placeholder="例如：資電館 204 · 13:20–16:20">
             </div>
@@ -900,6 +1163,11 @@
             <button type="button" id="ce-batch-16" class="ghost-btn ce-add-row-btn">＋ 批次產生 16 週</button>
             <button type="button" id="ce-batch-18" class="ghost-btn ce-add-row-btn">＋ 批次產生 18 週</button>
           </div>
+        </section>
+        <section id="ce-panel-stages" class="ce-panel" role="tabpanel" hidden>
+          <p class="ce-protection-note">設定專案階段或知識分類資料夾；勾選「官方規範」時，放入該分類的檔案將優先用於規定與評分查詢。刪除分類時，既有檔案將自動退回專案根目錄保存。</p>
+          <div id="ce-stages-list" class="ce-stages-list"></div>
+          <button type="button" id="ce-add-stage" class="ghost-btn ce-add-row-btn">＋ 新增專案分類</button>
         </section>
         <section id="ce-panel-exams" class="ce-panel" role="tabpanel" hidden>
           <p class="ce-protection-note">若選擇明確日期，月行事曆將優先以該日期顯示；否則依所選關聯週次自動換算。</p>
@@ -931,10 +1199,14 @@
     <section class="cal-milestone-notes" aria-labelledby="cal-milestone-notes-title">
       <h3 id="cal-milestone-notes-title">備註</h3>
       <p id="cal-milestone-notes"></p>
+      <textarea id="cal-milestone-notes-input" rows="3" maxlength="300" placeholder="輸入考試範圍、準備提醒或專案備註…" hidden></textarea>
+      <p id="cal-milestone-notes-status" class="cal-milestone-notes-status" role="status"></p>
     </section>
     <footer class="cal-detail-actions cal-milestone-actions">
-      <a id="cal-milestone-overview" class="cal-detail-btn" hidden>開啟課程總覽筆記</a>
-      <button type="button" class="cal-detail-btn is-primary" data-close autofocus>關閉</button>
+      <button type="button" id="cal-milestone-edit-notes" class="cal-detail-btn">編輯備註</button>
+      <button type="button" id="cal-milestone-cancel-notes" class="cal-detail-btn" hidden>取消</button>
+      <button type="button" id="cal-milestone-save-notes" class="cal-detail-btn is-primary" hidden>儲存備註</button>
+      <button type="button" id="cal-milestone-close-btn" class="cal-detail-btn is-primary" data-close autofocus>關閉</button>
     </footer>
   </dialog>
   <dialog id="calendar-event-dialog" class="calendar-event-dialog" aria-labelledby="cal-evt-dialog-title">
@@ -972,7 +1244,7 @@
         </div>
       </div>
       <label for="cal-evt-notes">備註（選填）</label>
-      <textarea id="cal-evt-notes" rows="3" maxlength="400" placeholder="補充範圍、繳交連結或提醒事項…"></textarea>
+      <textarea id="cal-evt-notes" rows="3" maxlength="500" placeholder="補充範圍、繳交連結或提醒事項…"></textarea>
       <p id="cal-evt-status" role="status"></p>
       <div class="cal-evt-actions">
         <button type="button" id="cal-evt-delete" class="danger-btn" hidden>刪除事件</button>

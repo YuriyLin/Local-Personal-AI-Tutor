@@ -20,6 +20,7 @@ const groupHeights = readLocal("biibo-group-heights", {});
 let dragged = null;
 let folderToMove = null;
 let folderToRename = null;
+let docToRename = null;
 let infoDocument;
 let noteSource = null;
 let noteExtra = "";
@@ -31,6 +32,24 @@ if (!["edit", "split", "preview"].includes(noteViewMode)) noteViewMode = "edit";
 let notePreviewTimer = 0;
 let notePreviewSeq = 0;
 let noteDeleteConfirmTimer = 0;
+
+function isProjectWorkspacePlan(plan) {
+  return plan?.workspace_type === "project" || plan?.kind === "project";
+}
+
+function syncWorkspaceLabels() {
+  const plan = typeof window.getActiveCoursePlan === "function" ? window.getActiveCoursePlan() : null;
+  const isProject = isProjectWorkspacePlan(plan);
+  const docTitle = $("doc-title");
+  if (docTitle && !window.reader?.doc) {
+    docTitle.textContent = tr(isProject ? "文件閱讀器" : "課程閱讀器");
+  }
+  const folderKindCourseOpt = $("folder-kind")?.querySelector('option[value="course"]');
+  if (folderKindCourseOpt) {
+    folderKindCourseOpt.textContent = tr(isProject ? "專案資料" : "課程教材");
+  }
+}
+window.syncWorkspaceLabels = syncWorkspaceLabels;
 
 function normalizeGroup(value) {
   return value === "personal" ? "personal" : "course";
@@ -162,12 +181,59 @@ function openDocInfo(doc) {
   $("doc-info-dialog").showModal();
 }
 
+function collectFolderSubtreeIds(rootId) {
+  const ids = new Set();
+  if (!rootId) return ids;
+  ids.add(rootId);
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const f of state.folders) {
+      if (f.parent_id && ids.has(f.parent_id) && !ids.has(f.id)) {
+        ids.add(f.id);
+        changed = true;
+      }
+    }
+  }
+  return ids;
+}
+
+function syncFolderOfficialWithParent() {
+  const box = $("folder-official");
+  if (!box) return;
+  const group = normalizeGroup($("folder-kind")?.value || "course");
+  const parentId = $("folder-parent")?.value || "";
+  if (group !== "course") {
+    box.checked = false;
+    delete box.dataset.autoFromParent;
+    return;
+  }
+  if (parentId && typeof isFolderOfficialInState === "function" && isFolderOfficialInState(parentId)) {
+    box.checked = true;
+    box.dataset.autoFromParent = "1";
+  } else if (box.dataset.autoFromParent === "1") {
+    box.checked = false;
+    delete box.dataset.autoFromParent;
+  }
+}
+
 function openFolderDialog(defaultGroup = "course") {
   const group = normalizeGroup(defaultGroup);
   $("folder-form").reset();
   $("folder-status").textContent = "";
   if ($("folder-kind")) $("folder-kind").value = group;
+  if ($("folder-official-wrap")) $("folder-official-wrap").hidden = group !== "course";
+  if ($("folder-official")) {
+    $("folder-official").checked = false;
+    delete $("folder-official").dataset.autoFromParent;
+  }
   $("folder-parent").replaceChildren(...folderOptions("此類別頂層", group));
+  const activePlan = typeof window.getActiveCoursePlan === "function" ? window.getActiveCoursePlan() : null;
+  if (group === "course" && activePlan?.root_folder_id) {
+    const optExists = [...$("folder-parent").options].some(o => o.value === activePlan.root_folder_id);
+    if (optExists) $("folder-parent").value = activePlan.root_folder_id;
+  }
+  syncFolderOfficialWithParent();
   $("folder-dialog").showModal();
   $("folder-name").focus();
 }
@@ -185,6 +251,7 @@ function materialsList(files) {
   const list = element("ul");
   for (const doc of sorted) {
     const row = element("li",undefined, doc.pinned ? "material-row is-pinned" : "material-row");
+    if ((doc.kind === "pdf" || doc.kind === "text") && doc.official) row.dataset.official = "true";
     const link = element("button", undefined, "doc-link");
     link.type = "button";
     link.dataset.key = doc.id;
@@ -194,6 +261,11 @@ function materialsList(files) {
       element("span", badge.label, `doc-badge ${badge.cls}`),
       element("span", doc.name, "doc-link-name")
     );
+    if ((doc.kind === "pdf" || doc.kind === "text") && doc.official) {
+      const offBadge = element("span", tr("官方"), "doc-official-badge");
+      offBadge.title = tr("設為官方規範來源");
+      link.append(offBadge);
+    }
     if (doc.note_page) link.append(element("span", `P.${doc.note_page}`, "doc-page-badge"));
     if (doc.pinned) {
       const pin = element("span", undefined, "doc-pin-icon");
@@ -203,6 +275,17 @@ function materialsList(files) {
       link.append(pin);
     }
     link.addEventListener("click", () => Promise.resolve().then(() => openDocument(doc.id)).catch(report));
+    row.addEventListener("contextmenu", event => {
+      if (event.target.closest(".material-move")) return;
+      event.preventDefault();
+      openDocumentMenu(doc, link, { x: event.clientX, y: event.clientY });
+    });
+    link.addEventListener("keydown", event => {
+      if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
+        event.preventDefault();
+        openDocumentMenu(doc, link);
+      }
+    });
     enableMaterialDrag(link, "document", doc);
     const move = button("⋯",() => openDocInfo(doc),"material-move");
     move.setAttribute("aria-label",tr("移動教材") + " · " + doc.name);
@@ -250,7 +333,11 @@ function openKindAddMenu(group, triggerBtn) {
   addDocBtn.type = "button";
   addDocBtn.setAttribute("role", "menuitem");
   addDocBtn.innerHTML = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M12 18v-6"/><path d="M9 15h6"/></svg>`;
-  addDocBtn.append(element("span", tr(groupMaterialActionLabel[group] || "匯入教材")));
+  const activePlanForMenu = typeof window.getActiveCoursePlan === "function" ? window.getActiveCoursePlan() : null;
+  const addDocLabel = group === "course" && isProjectWorkspacePlan(activePlanForMenu)
+    ? "匯入專案資料"
+    : (groupMaterialActionLabel[group] || "匯入教材");
+  addDocBtn.append(element("span", tr(addDocLabel)));
   addDocBtn.addEventListener("click", () => {
     closeKindAddMenu();
     triggerAddMaterialForGroup(group);
@@ -317,11 +404,19 @@ function openFolderMenu(folder, group, heading, point) {
   const remove = button(tr("刪除分類"), async () => {
     closeKindAddMenu();
     const parent = state.folders.find(item => item.id === folder.parent_id);
-    const confirmed = window.confirm(parent
-      ? (english() ? `Delete “${folder.name}”? Materials and subfolders will move to “${parent.name}”.`
-        : `刪除「${folder.name}」？教材與子分類會移到「${parent.name}」。`)
-      : (english() ? `Delete “${folder.name}”? Materials and subfolders will move to the top level.`
-        : `刪除「${folder.name}」？教材與子分類會移到目前區塊的頂層。`));
+    const confirmed = await window.biiboConfirm({
+      title: english() ? "Delete category?" : "刪除分類？",
+      message: parent
+        ? (english()
+            ? `Delete “${folder.name}”? Materials and subfolders will move to “${parent.name}”.`
+            : `將刪除「${folder.name}」，底下的教材與子分類會移到「${parent.name}」。`)
+        : (english()
+            ? `Delete “${folder.name}”? Materials and subfolders will move to the top level.`
+            : `將刪除「${folder.name}」，底下的教材與子分類會移到目前區塊的頂層。`),
+      confirmLabel: tr("確定刪除"),
+      cancelLabel: tr("取消"),
+      tone: "danger"
+    });
     if (!confirmed) { heading.focus(); return; }
     await api(endpoint, { method: "DELETE" });
     for (const child of state.folders.filter(item => item.parent_id === folder.id)) {
@@ -335,10 +430,121 @@ function openFolderMenu(folder, group, heading, point) {
     } catch { /* The server has saved the change. */ }
     await refreshDocuments();
     (folderHeading(folder.parent_id) || $("materials").querySelector(`[data-group="${group}"] > summary`))?.focus();
-  }, "kind-add-option");
-  for (const action of [rename, move, remove]) action.setAttribute("role", "menuitem");
-  menu.append(rename, move, remove);
+  }, "kind-add-option is-danger");
+  for (const action of [rename, move]) action.setAttribute("role", "menuitem");
+  menu.append(rename, move);
+  if (group === "course") {
+    const effOfficial = isFolderOfficialInState(folder.id);
+    const toggleOfficial = button(
+      effOfficial ? tr("取消官方規範標記") : tr("設為官方規範來源"),
+      async () => {
+        closeKindAddMenu();
+        await api(endpoint, { method: "PATCH", ...json({ official: !effOfficial }) });
+        await refreshDocuments();
+      },
+      "kind-add-option"
+    );
+    toggleOfficial.setAttribute("role", "menuitem");
+    menu.append(toggleOfficial);
+  }
+  const sep = element("div", undefined, "menu-separator");
+  sep.setAttribute("role", "separator");
+  remove.setAttribute("role", "menuitem");
+  menu.append(sep, remove);
   positionLibraryMenu(menu, heading, point);
+}
+
+function docLinkElement(id) {
+  return id ? $("materials")?.querySelector(`.doc-link[data-key="${CSS.escape(id)}"]`) : null;
+}
+
+function openDocumentMenu(doc, triggerEl, point) {
+  closeKindAddMenu();
+  const menu = element("div", undefined, "kind-add-menu doc-context-menu");
+  menu.setAttribute("role", "menu");
+  menu.setAttribute("aria-label", doc.name);
+
+  const renameBtn = button(tr("重新命名"), () => {
+    closeKindAddMenu();
+    docToRename = doc;
+    $("rename-doc-name").value = doc.name;
+    $("rename-doc-status").textContent = "";
+    $("rename-doc-dialog").showModal();
+    $("rename-doc-name").select();
+  }, "kind-add-option");
+  renameBtn.setAttribute("role", "menuitem");
+
+  const infoBtn = button(tr("移動與編輯概述"), () => {
+    closeKindAddMenu();
+    openDocInfo(doc);
+  }, "kind-add-option");
+  infoBtn.setAttribute("role", "menuitem");
+
+  menu.append(renameBtn, infoBtn);
+
+  if (doc.kind === "pdf" || doc.kind === "text") {
+    const isOfficial = Boolean(doc.official);
+    const officialBtn = button(
+      isOfficial ? tr("取消官方參考標記") : tr("設為官方參考來源"),
+      async () => {
+        closeKindAddMenu();
+        try {
+          await api(`/api/documents/${encodeURIComponent(doc.id)}/info`, {
+            method: "PATCH",
+            ...json({ official: !isOfficial })
+          });
+          await refreshDocuments();
+          window.showBiiboToast?.(
+            isOfficial ? tr("已取消官方參考標記") : tr("已設為官方參考來源"),
+            doc.name
+          );
+        } catch (error) { report(error); }
+      },
+      "kind-add-option"
+    );
+    officialBtn.setAttribute("role", "menuitem");
+    menu.append(officialBtn);
+  }
+
+  const sep = element("div", undefined, "menu-separator");
+  sep.setAttribute("role", "separator");
+  menu.append(sep);
+
+  const deleteBtn = button(tr(doc.kind === "personal" ? "刪除筆記" : "刪除教材"), () => {
+    const confirmRow = element("div", undefined, "menu-confirm-row");
+    const okBtn = button(tr("確定刪除"), async () => {
+      okBtn.disabled = cancelBtn.disabled = true;
+      try {
+        await api(`/api/documents/${encodeURIComponent(doc.id)}`, { method: "DELETE" });
+        closeKindAddMenu();
+        if (state.document === doc.id || window.reader?.doc?.id === doc.id) {
+          window.clearActiveReader?.();
+        }
+        if (doc.note_id && doc.note_id === noteEdition) {
+          noteEdition = "";
+          noteDirty = false;
+          await pickNote("");
+        }
+        await refreshDocuments();
+        if (typeof window.refreshCoursesView === "function") await window.refreshCoursesView();
+        window.showBiiboToast?.(tr("已刪除教材"), doc.name);
+      } catch (error) {
+        closeKindAddMenu();
+        report(error);
+      }
+    }, "quiz-confirm-delete");
+    const cancelBtn = button(tr("取消"), () => {
+      confirmRow.replaceWith(deleteBtn);
+      deleteBtn.focus({ preventScroll: true });
+    }, "quiz-confirm-cancel");
+    confirmRow.append(okBtn, cancelBtn);
+    deleteBtn.replaceWith(confirmRow);
+    cancelBtn.focus({ preventScroll: true });
+  }, "kind-add-option is-danger");
+  deleteBtn.setAttribute("role", "menuitem");
+  menu.append(deleteBtn);
+
+  positionLibraryMenu(menu, triggerEl, point);
 }
 
 function folderHeading(id) {
@@ -358,6 +564,30 @@ bindForm("rename-folder-form", async () => {
 $("rename-folder-dialog").addEventListener("close", () => {
   folderHeading(folderToRename?.id)?.focus();
   folderToRename = null;
+});
+
+bindForm("rename-doc-form", async () => {
+  const doc = docToRename;
+  const name = $("rename-doc-name").value.trim();
+  if (!name) throw Error(tr("請輸入教材名稱。"));
+  if (name !== doc.name) {
+    await api(`/api/documents/${encodeURIComponent(doc.id)}/info`, { method: "PATCH", ...json({ name }) });
+    if (window.reader?.doc?.id === doc.id) {
+      window.reader.doc.name = name;
+      $("doc-title").textContent = name;
+    }
+    if (doc.note_id && doc.note_id === noteEdition && $("note-title")) {
+      $("note-title").value = name;
+    }
+    await refreshDocuments();
+    if (typeof window.refreshCoursesView === "function") await window.refreshCoursesView();
+    window.showBiiboToast?.(tr("已重新命名"), name);
+  }
+  $("rename-doc-dialog").close();
+}, "rename-doc-status");
+$("rename-doc-dialog").addEventListener("close", () => {
+  docLinkElement(docToRename?.id)?.focus();
+  docToRename = null;
 });
 
 document.addEventListener("pointerdown", event => {
@@ -442,9 +672,44 @@ function renderMaterials() {
   closeKindAddMenu();
   const root = $("materials");
   const content = document.createDocumentFragment();
-  for (const [group, label] of Object.entries(sidebarGroups)) {
-    const groupDocs = state.documents.filter(d => docGroupOf(d) === group);
-    const groupFolders = state.folders.filter(f => folderGroupOf(f) === group);
+  const activePlan = typeof window.getActiveCoursePlan === "function" ? window.getActiveCoursePlan() : null;
+  const isProjectSpace = isProjectWorkspacePlan(activePlan);
+  const scopedActive = Boolean(
+    activePlan?.root_folder_id && state.folders.some(f => f.id === activePlan.root_folder_id)
+  );
+  const scopedFolderIds = scopedActive ? collectFolderSubtreeIds(activePlan.root_folder_id) : null;
+  syncWorkspaceLabels();
+
+  const scopedCourseDocIds = scopedActive
+    ? new Set(
+        state.documents
+          .filter(d => docGroupOf(d) === "course" && d.folder_id && scopedFolderIds.has(d.folder_id))
+          .map(d => d.id)
+      )
+    : null;
+
+  for (const [group, defaultLabel] of Object.entries(sidebarGroups)) {
+    const label = group === "course" && isProjectSpace ? "專案資料" : defaultLabel;
+    let groupDocs = state.documents.filter(d => docGroupOf(d) === group);
+    let groupFolders = state.folders.filter(f => folderGroupOf(f) === group);
+    let dropParentId = null;
+
+    if (scopedActive) {
+      if (group === "course") {
+        dropParentId = activePlan.root_folder_id;
+        groupDocs = groupDocs.filter(d => d.folder_id && scopedFolderIds.has(d.folder_id));
+        groupFolders = groupFolders.filter(f => f.id !== activePlan.root_folder_id && scopedFolderIds.has(f.id));
+      } else {
+        groupDocs = groupDocs.filter(
+          d =>
+            d.id === activePlan.overview_document_id ||
+            (d.original_id && scopedCourseDocIds.has(d.original_id)) ||
+            (d.folder_id && scopedFolderIds.has(d.folder_id))
+        );
+        groupFolders = groupFolders.filter(f => scopedFolderIds.has(f.id));
+      }
+    }
+
     const groupFolderIds = new Set(groupFolders.map(f => f.id));
     const rootDocs = groupDocs.filter(d => !d.folder_id || !groupFolderIds.has(d.folder_id));
     const isEmpty = !groupDocs.length && !groupFolders.length;
@@ -454,7 +719,7 @@ function renderMaterials() {
     section.open = isEmpty ? false : groupExpanded.has(group);
 
     const summary = element("summary", undefined, "kind-summary");
-    dropTarget(summary, null, group);
+    dropTarget(summary, dropParentId, group);
     const chevron = element("span", undefined, "kind-chevron");
     chevron.setAttribute("aria-hidden", "true");
     const title = element("span", tr(label), "kind-title");
@@ -485,8 +750,18 @@ function renderMaterials() {
         for (const folder of children) {
           const node = element("details", undefined, "material-folder");
           node.dataset.folderId = folder.id;
+          const isOfficialFolder = group === "course" && (typeof isFolderOfficialInState === "function" ? isFolderOfficialInState(folder.id) : Boolean(folder.official));
+          if (isOfficialFolder) node.dataset.official = "true";
           node.open = folderExpanded.has(folder.id);
-          const heading = element("summary", folder.name);
+          const heading = element("summary");
+          const files = groupDocs.filter(doc => doc.folder_id === folder.id);
+          heading.append(element("span", folder.name, "material-folder-name"));
+          if (isOfficialFolder) {
+            heading.append(element("span", tr("官方"), "folder-official-badge"));
+          }
+          if (files.length > 0) {
+            heading.append(element("span", String(files.length), "material-folder-count"));
+          }
           enableMaterialDrag(heading, "folder", folder);
           dropTarget(heading, folder.id, group);
           heading.setAttribute("aria-haspopup", "menu");
@@ -502,7 +777,6 @@ function renderMaterials() {
               openFolderMenu(folder, group, heading);
             }
           });
-          const files = groupDocs.filter(doc => doc.folder_id === folder.id);
           node.append(heading, materialsList(files));
           renderGroupFolders(folder.id, node);
           node.addEventListener("toggle", () => {
@@ -550,11 +824,25 @@ window.expandCourseFolder = (folderId) => {
 };
 
 $("folder-kind")?.addEventListener("change", () => {
-  $("folder-parent").replaceChildren(...folderOptions("此類別頂層", $("folder-kind").value));
+  const group = $("folder-kind").value;
+  if ($("folder-official-wrap")) $("folder-official-wrap").hidden = group !== "course";
+  $("folder-parent").replaceChildren(...folderOptions("此類別頂層", group));
+  syncFolderOfficialWithParent();
+});
+$("folder-parent")?.addEventListener("change", syncFolderOfficialWithParent);
+$("folder-official")?.addEventListener("change", () => {
+  delete $("folder-official").dataset.autoFromParent;
 });
 bindForm("folder-form",async () => {
   const group = normalizeGroup($("folder-kind")?.value || "course");
-  const folder = await post("/api/folders",{name:$("folder-name").value,parent_id:$("folder-parent").value || null});
+  const officialBox = $("folder-official");
+  const keepInherited = officialBox?.dataset.autoFromParent === "1";
+  const payload = {
+    name: $("folder-name").value,
+    parent_id: $("folder-parent").value || null,
+    ...(group === "course" && !keepInherited ? { official: Boolean(officialBox?.checked) } : {})
+  };
+  const folder = await post("/api/folders", payload);
   folderGroups[folder.id] = group;
   groupExpanded.add(group);
   folderExpanded.add(folder.id);
@@ -1081,6 +1369,7 @@ $("note-body")?.addEventListener("keydown", event => {
 setNoteViewMode(noteViewMode);
 updateNoteWordCount();
 document.addEventListener("aita-language", () => {
+  syncWorkspaceLabels();
   updateNoteSourceLabel();
   updateNoteWordCount();
 });

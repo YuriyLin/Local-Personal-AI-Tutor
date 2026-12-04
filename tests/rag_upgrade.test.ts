@@ -235,6 +235,21 @@ test('binary vector persistence round-trips Float32 vectors across restarts and 
     assert.ok(Math.abs(restored[0] - 0.6) < 1e-6);
     assert.ok(Math.abs(restored[1] - 0.8) < 1e-6);
 
+    const binPath = path.join(dir, 'vectors.bin');
+    const manifestPath = path.join(dir, 'vectors.manifest.json');
+    const originalBin = fs.readFileSync(binPath);
+    const corruptBin = Buffer.from(originalBin);
+    corruptBin[0] ^= 1;
+    fs.writeFileSync(binPath, corruptBin);
+    clearVectors();
+    assert.equal(loadVectorCache(dir), 0);
+    assert.equal(store.vectors.size, 0);
+    fs.writeFileSync(binPath, originalBin);
+    const legacyManifest = JSON.parse(fs.readFileSync(manifestPath, 'utf-8'));
+    delete legacyManifest.bin_sha256;
+    fs.writeFileSync(manifestPath, JSON.stringify(legacyManifest));
+    assert.equal(loadVectorCache(dir), 3);
+
     const pruned = pruneOrphanVectors();
     assert.equal(pruned, 2);
     assert.equal(store.vectors.size, 1);

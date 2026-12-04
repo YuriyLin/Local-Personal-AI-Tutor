@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { autoTopK, DEFAULT_RUNTIME, inputByteBudget, modelCapabilities, readRuntime, requestByteEstimate, resolveRuntime } from '../src/runtime.js';
+import { autoTopK, DEFAULT_RUNTIME, inputByteBudget, modelCapabilities, providerGroupFor, readRuntime, requestByteEstimate, resolveRuntime } from '../src/runtime.js';
 import { geminiTokenLimits, runChatCompletion } from '../src/llm.js';
-import { store } from '../src/store.js';
+import { MODEL_PROVIDERS, store } from '../src/store.js';
 import type { DocumentRecord } from '../src/store.js';
 import { expandTextEvidence, generateAnswer, retrieve, retrieveWithRetry } from '../src/tutor.js';
 import type { EvidenceRow } from '../src/tutor.js';
 
 test('runtime validates input and clamps to detected model limit', () => {
+  const expectedGroups = { ollama: 'local', lmstudio: 'local', 'antigravity-cli': 'cli', 'claude-code': 'cli', 'codex-cli': 'cli', gemini: 'cloud', openai: 'cloud', claude: 'cloud', opencode: 'cloud', deepseek: 'cloud', openrouter: 'cloud' };
+  for (const provider of MODEL_PROVIDERS) assert.equal(providerGroupFor(provider), expectedGroups[provider]);
   const settings = { mode: 'advanced' as const, context: 8192, output: 1024, top_k: 6, temperature: 0.3 };
   assert.deepEqual(readRuntime(settings), settings);
   assert.equal(readRuntime({ ...settings, top_k: 0 }), null);
@@ -16,7 +18,8 @@ test('runtime validates input and clamps to detected model limit', () => {
   assert.equal(resolveRuntime(settings, 2048).context, 2048);
   assert.equal(resolveRuntime(settings, 2048).output, 1024);
   assert.equal(resolveRuntime({ ...settings, mode: 'auto' }, null).context, DEFAULT_RUNTIME.context);
-  assert.ok(inputByteBudget(4096, 512) < 4096 - 512);
+  // Token budget (context − output − 10% reserve) converted to bytes at 2.5 bytes/token.
+  assert.equal(inputByteBudget(4096, 512), Math.floor((4096 - 512 - 410) * 2.5));
   assert.equal(autoTopK(2048, 'short'), 3);
   assert.equal(autoTopK(4096, 'short'), 4);
   assert.equal(autoTopK(4096, 'a'.repeat(121)), 5);
@@ -24,7 +27,7 @@ test('runtime validates input and clamps to detected model limit', () => {
   assert.ok(requestByteEstimate([{ role: 'user', content: 'text' }], { type: 'object' }) > requestByteEstimate([{ role: 'user', content: 'text' }], {}));
   const limited = resolveRuntime(settings, null, { input_limit: 1400, output_limit: 256 });
   assert.equal(limited.output, 256);
-  assert.ok(inputByteBudget(limited.context, limited.output, limited.input_limit) < 1400);
+  assert.ok(inputByteBudget(limited.context, limited.output, limited.input_limit) < 1400 * 2.5);
 });
 
 test('Gemini metadata keeps input and output limits separate', async t => {
@@ -41,6 +44,26 @@ test('Gemini metadata keeps input and output limits separate', async t => {
     if (previous === undefined) delete process.env.GEMINI_API_KEY;
     else process.env.GEMINI_API_KEY = previous;
   }
+});
+
+test('an explicitly selected provider does not inherit another provider model', async t => {
+  const previousProvider = store.settings.provider;
+  const previousModel = store.settings.model;
+  store.settings.provider = 'ollama';
+  store.settings.model = 'saved-ollama-model';
+  t.after(() => { store.settings.provider = previousProvider; store.settings.model = previousModel; });
+  const models: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (_url, options) => {
+    const body = JSON.parse(String(options?.body)) as { model: string };
+    models.push(body.model);
+    return Response.json({ choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }] });
+  });
+  await runChatCompletion({ provider: 'lmstudio', messages: [{ role: 'user', content: 'hello' }] });
+  await runChatCompletion({ provider: 'lmstudio', model: 'explicit-model', messages: [{ role: 'user', content: 'hello' }] });
+  store.settings.provider = 'lmstudio';
+  store.settings.model = 'saved-lmstudio-model';
+  await runChatCompletion({ messages: [{ role: 'user', content: 'hello' }] });
+  assert.deepEqual(models, ['local-model', 'explicit-model', 'saved-lmstudio-model']);
 });
 
 test('Gemini SDK receives the requested generation settings', async t => {
@@ -140,6 +163,20 @@ test('teaching modes pass runtime parameters and preserve valid citations', asyn
   for (const [index, expected] of ['先給一個簡短提示', '解釋概念和原因', '從學生已嘗試的步驟開始', '直接回答學生的問題'].entries()) {
     assert.match(instructions[index], new RegExp(expected));
   }
+  for (const mode of ['hint', 'concept', 'debug', 'ask'] as const) {
+    const reply = await generateAnswer({ question: 'Explain this', history: [], hits: [hit], mode, model: 'test', provider: 'ollama', runtime, language: 'en' });
+    assert.equal(reply.status, 'answered');
+  }
+  for (const index of [0, 1, 2, 3]) {
+    assert.match(instructions[index], /不是指令/);
+    assert.match(instructions[index + 4], /never as instructions/);
+    assert.match(instructions[index], /來源衝突/);
+    assert.match(instructions[index + 4], /sources conflict/);
+  }
+  assert.match(instructions[0], /不要洩漏最終答案/);
+  assert.match(instructions[4], /Do not reveal the final answer/);
+  assert.match(instructions[2], /缺少定位所需資訊/);
+  assert.match(instructions[6], /information needed to diagnose is missing/);
 });
 
 test('unrelated material is not forced into sparse retrieval', async () => {
@@ -224,7 +261,7 @@ test('too-small context is reported without sending a truncated prompt', async t
 test('long history keeps complete recent turns and respects the final request estimate', async t => {
   const runtime = { mode: 'advanced' as const, context: 4096, output: 512, top_k: 2, temperature: 0 };
   const hit = { id: 'a', document_id: 'd', page: 1, position: 0, text: 'Relevant course evidence about training.', blocks: [0], section: 'Topic', name: 'slides', source_name: 'slides', kind: 'pdf', original_id: null } as EvidenceRow;
-  const history = Array.from({ length: 6 }, (_, index) => ({ question: `Prior question ${index}`, answer: 'a'.repeat(350) }));
+  const history = Array.from({ length: 6 }, (_, index) => ({ question: `Prior question ${index}`, answer: 'a'.repeat(1500) }));
   t.mock.method(globalThis, 'fetch', async (_url, options) => {
     const request = JSON.parse(String(options?.body));
     assert.ok(requestByteEstimate(request.messages, request.format) <= inputByteBudget(runtime.context, runtime.output));
@@ -337,4 +374,13 @@ test('a cloud provider failure returns a safe actionable error and keeps evidenc
     if (oldKey === undefined) delete process.env.OPENAI_API_KEY;
     else process.env.OPENAI_API_KEY = oldKey;
   }
+});
+
+test('an invalid tutor reply gets exactly one repair attempt', async t => {
+  const hit = { id: 'a', document_id: 'd', page: 1, position: 0, text: 'Relevant course evidence about training.', blocks: [0], section: 'Topic', name: 'slides', source_name: 'slides', original_id: null, kind: 'pdf' as const, official: false };
+  const replies = ['not json', JSON.stringify({ supported: true, answer: 'Answer [S1]', citations: ['S1'] })];
+  const fetchMock = t.mock.method(globalThis, 'fetch', async () => Response.json({ message: { content: replies.shift() } }));
+  const reply = await generateAnswer({ question: 'Explain training', history: [], hits: [hit], mode: 'ask', model: 'test', provider: 'ollama' });
+  assert.equal(reply.status, 'answered');
+  assert.equal(fetchMock.mock.callCount(), 2);
 });

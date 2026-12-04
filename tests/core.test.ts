@@ -1,21 +1,29 @@
 import assert from 'node:assert/strict';
+import { breakInlineSteps } from '../src/markdown.js';
 import test from 'node:test';
 import { cliGenerationArgs, isBlockedHost, isSafeModelName, isValidProvider, listProviderModels, parseCliReply, parseCodexModels, parseJsonFromLlm, stripThinkAndFence } from '../src/llm.js';
 import { renderMarkdown, sanitizeLatexDelimiters } from '../src/markdown.js';
 import { MODEL_PROVIDERS, pruneInactiveDocuments, pruneOldJobs, readCliOptions, store } from '../src/store.js';
-import { classifySyllabusWeek, cleanGeneratedMarkdown, generateDocumentQuiz, stratifiedSamplePages } from '../src/study.js';
-import { courseEvidence, courseHistory, expandPageEvidence, expandTextEvidence, generateAnswer, groupPageEvidence, isQuestionOptionEvidence, policyQuestion, searchQuery } from '../src/tutor.js';
+import { classifySyllabusWeek, cleanGeneratedMarkdown, generateDocumentQuiz, generateNoteDraft, stratifiedSamplePages } from '../src/study.js';
+import { courseEvidence, courseHistory, expandPageEvidence, expandTextEvidence, generateAnswer, groupPageEvidence, isQuestionOptionEvidence, policyQuestion, searchQuery, summarizeHint } from '../src/tutor.js';
 import type { EvidenceRow } from '../src/tutor.js';
 import type { CoursePlanRecord } from '../src/store.js';
 
 test('course history excludes other courses and unlabelled legacy turns', () => {
-  const turns = [{ course_id: 'a', question: 'a' }, { course_id: 'b', question: 'b' }, { question: 'legacy' }];
-  assert.deepEqual(courseHistory(turns, 'a'), [turns[0]]);
+  const turns = [
+    { course_id: 'a', question: 'a' }, { course_id: 'b', question: 'b' }, { question: 'legacy' },
+    { week_preview: { course_id: 'a' } }, { week_preview: { course_id: 'b' } },
+    { course_id: 'b', week_preview: { course_id: 'a' } },
+    { course_id: 'a', week_preview: { course_id: 'b' } },
+    { week_preview: null }, { week_preview: [] },
+  ];
+  assert.deepEqual(courseHistory(turns, 'a'), [turns[0], turns[3], turns[6]]);
   assert.deepEqual(courseHistory(turns, null), turns);
 });
 
 test('course requirement questions identify common bilingual wording', () => {
   for (const q of ['老師規定要幾層？', '老師這次的評分比例是多少？', '作業 deadline 是哪天？',
+    '競賽評分標準是什麼？', '上傳格式規定要哪些欄位？', 'What is the competition submission format?',
     'When is the assignment due?', 'What is the grading rubric for this homework?']) {
     assert.equal(policyQuestion(q), true, q);
   }
@@ -97,7 +105,7 @@ test('complete assignment requests get guidance while ordinary questions still u
 
 test('oversized history is reported when it cannot fit in the prompt', async () => {
   const reply = await generateAnswer({
-    question: '請解釋', history: [{ question: '問題', answer: '長'.repeat(1000) }],
+    question: '請解釋', history: [{ question: '問題', answer: '長'.repeat(4000) }],
     hits: [], mode: 'concept', model: 'test', provider: 'ollama',
   });
   assert.equal(reply.history_truncated, true);
@@ -114,7 +122,7 @@ test('a follow-up retains earlier questions as context when the full prior turn 
     assert.match(messages[1].content, /請全程用繁體中文回答。/);
     return Response.json({ message: { content: JSON.stringify({ supported: true, answer: 'Answer', citations: ['S1'] }) } });
   });
-  const reply = await generateAnswer({ question: '那測試集呢？', history: [{ question: 'Titanic Age 缺失值如何填補？', answer: '長'.repeat(1000) }], hits: [hit], mode: 'concept', model: 'test', provider: 'ollama' });
+  const reply = await generateAnswer({ question: '那測試集呢？', history: [{ question: 'Titanic Age 缺失值如何填補？', answer: '長'.repeat(4000) }], hits: [hit], mode: 'concept', model: 'test', provider: 'ollama' });
   assert.equal(reply.history_truncated, true);
 });
 
@@ -180,6 +188,25 @@ test('insufficient model response retains retrieved passages without presenting 
   assert.deepEqual(reply.citations, []);
   assert.equal(reply.retrieved_evidence?.[0]?.chunk_id, 'chunk');
   assert.equal(reply.evidence_in_model_request, true);
+});
+
+test('unsupported debugging asks for reproducible details without presenting source citations', async t => {
+  t.mock.method(globalThis, 'fetch', async () =>
+    Response.json({ message: { content: JSON.stringify({ supported: false, answer: 'unverified diagnosis', citations: [] }) } }));
+  const hit = {
+    id: 'debug-chunk', document_id: 'doc', page: null, position: 0, text: 'A source passage about a course topic.',
+    blocks: [0], section: 'Topic', name: 'notes.txt', source_name: 'notes.txt', kind: 'text', original_id: null,
+  } as EvidenceRow;
+  for (const language of ['zh-Hant', 'en'] as const) {
+    for (const hits of [[], [hit]]) {
+      const reply = await generateAnswer({ question: 'Training failed', history: [], hits, mode: 'debug', model: 'test', provider: 'ollama', language });
+      assert.equal(reply.status, 'insufficient');
+      assert.equal(reply.citations.length, 0);
+      assert.doesNotMatch(reply.answer, /unverified diagnosis/);
+      assert.match(reply.answer, language === 'en' ? /minimal reproducible code example/ : /最小重現程式碼/);
+      assert.equal(reply.retrieved_evidence?.length || 0, hits.length);
+    }
+  }
 });
 
 test('multiple-choice passages are not treated as factual evidence', async t => {
@@ -267,6 +294,85 @@ test('Markdown renders bare line breaks in tables while preserving code and bloc
   assert.match(html, /<td>First<br\s*\/?>(?:\n)?Second\s*<br\s*\/?>(?:\n)?Third<\/td>/);
   assert.match(html, /<code>&lt;br&gt;<\/code>/);
   assert.doesNotMatch(html, /<script>/);
+});
+
+test('Markdown repairs malformed LLM table separators, multiline cells, and flattened rows outside code fences', () => {
+  const brokenScreenshotTable = [
+    '### 📚 建議學習順序與重點總結',
+    '| 階段 | 學習目標 | 關鍵操作步驟 | 易錯點提醒 |',
+    '| :--- | :--- | :--- | : |',
+    '| **1. 基礎 (SFS 原理)** | 理解 SFS | 1. 從無特徵開始',
+    '2. 加入特徵並計算 Cross-Val 得分',
+    '3. 若得分低則捨棄 | ❌ **不要盲目加入特徵**',
+    '❌ **忽略交叉驗證結果** |',
+    '',
+    '```text',
+    '| Literal | Code |',
+    '| :--- | : |',
+    '```',
+  ].join('\n');
+  const html = renderMarkdown(brokenScreenshotTable);
+  assert.match(html, /<table>/);
+  assert.match(html, /<th>易錯點提醒<\/th>/);
+  assert.match(html, /<td>1\. 從無特徵開始<br\s*\/?>\s*2\. 加入特徵並計算 Cross-Val 得分<br\s*\/?>\s*3\. 若得分低則捨棄<\/td>/);
+  assert.doesNotMatch(html, /<p>\| 階段/);
+  // Fenced code block stays untouched
+  assert.match(html, /<pre><code[^>]*>\| Literal \| Code \|\n\| :--- \| : \|\n<\/code><\/pre>/);
+
+  // Flattened single-line pipe table renders as a real table
+  const flattened = '| A | B | | :--- | : | | 1 | 2 |';
+  const flatHtml = renderMarkdown(flattened);
+  assert.match(flatHtml, /<table>/);
+  assert.match(flatHtml, /<td>1<\/td>\s*<td>2<\/td>/);
+
+  // Empty cell inside a valid row is NOT split into multiple rows
+  const emptyCell = '| A | B | C |\n| --- | --- | --- |\n| 1 | | 3 |';
+  const emptyHtml = renderMarkdown(emptyCell);
+  assert.equal((emptyHtml.match(/<tr>/g) || []).length, 2);
+
+  // Zero-space empty cell (`||`) inside a valid row is also NOT split into multiple rows
+  const zeroSpaceEmpty = '| A | B | C |\n| --- | --- | --- |\n| 1 || 3 |';
+  const zeroSpaceEmptyHtml = renderMarkdown(zeroSpaceEmpty);
+  assert.equal((zeroSpaceEmptyHtml.match(/<tr>/g) || []).length, 2);
+  assert.match(zeroSpaceEmptyHtml, /<td>1<\/td>\s*<td><\/td>\s*<td>3<\/td>/);
+
+  // Exact screenshot defect: zero-space `||` header/separator/body + malformed `:` separator + multiline cells + `||` row 2 continuation
+  const screenshotZeroSpace = [
+    '### 📚 建議學習順序與重點總結',
+    '| 階段 | 學習目標 | 關鍵操作步驟 | 易錯點提醒 ||:--- |:--- |:--- |:|| **1. 基礎 (SFS 原理)** | 理解 SFS 如何逐步篩選特徵 | 1. 從無特徵開始',
+    '2. 加入特徵並計算 Cross-Val 得分',
+    '3. 若得分低則捨棄，否則繼續 | ❌ **不要盲目加入特徵**：必須先驗證有效性。',
+    '❌ **忽略交叉驗證結果**：只看最終模型得分。 || **2. 應用**',
+    '(資料前處理) | 正確切分訓練與測試集 | 1. 先切分再標準化 | ❌ 避免資料洩漏 |',
+  ].join('\n');
+  const screenshotHtml = renderMarkdown(screenshotZeroSpace);
+  assert.match(screenshotHtml, /<table>/);
+  assert.equal((screenshotHtml.match(/<tr>/g) || []).length, 3);
+  assert.match(screenshotHtml, /<th>階段<\/th>\s*<th>學習目標<\/th>\s*<th>關鍵操作步驟<\/th>\s*<th>易錯點提醒<\/th>/);
+  assert.match(screenshotHtml, /<td><strong>1\. 基礎 \(SFS 原理\)<\/strong><\/td>/);
+  assert.match(screenshotHtml, /1\. 從無特徵開始<br\s*\/?>\s*2\. 加入特徵並計算 Cross-Val 得分<br\s*\/?>\s*3\. 若得分低則捨棄，否則繼續/);
+  assert.match(screenshotHtml, /<td><strong>2\. 應用<\/strong><br\s*\/?>\s*\(資料前處理\)<\/td>/);
+  assert.doesNotMatch(screenshotHtml, /<p>\| 階段/);
+
+  // Flattened multi-row table containing BOTH intentional empty cells (`||` and `| |`) and row boundaries (`||`)
+  const mixedEmptyAndMultiRow = '| A | B | C || --- | --- | --- || 1 || 3 || 4 | | 6 |';
+  const mixedHtml = renderMarkdown(mixedEmptyAndMultiRow);
+  assert.equal((mixedHtml.match(/<tr>/g) || []).length, 3);
+  assert.match(mixedHtml, /<td>1<\/td>\s*<td><\/td>\s*<td>3<\/td>/);
+  assert.match(mixedHtml, /<td>4<\/td>\s*<td><\/td>\s*<td>6<\/td>/);
+
+  // Header on line 1, separator + row 1 joined by `||` on line 2, plus escaped pipe inside cell
+  const sepJoinedBody = '| Expr | Note |\n|:---|:|| a \\| b | pipe ok || c | row 2 |';
+  const sepJoinedHtml = renderMarkdown(sepJoinedBody);
+  assert.equal((sepJoinedHtml.match(/<tr>/g) || []).length, 3);
+  assert.match(sepJoinedHtml, /<td>a \| b<\/td>\s*<td>pipe ok<\/td>/);
+  assert.match(sepJoinedHtml, /<td>c<\/td>\s*<td>row 2<\/td>/);
+
+  // Zero-space `||` inside fenced code block stays untouched
+  const fencedZeroSpace = '```text\n| A | B ||:---|:|| 1 | 2 |\n```';
+  const fencedHtml = renderMarkdown(fencedZeroSpace);
+  assert.doesNotMatch(fencedHtml, /<table>/);
+  assert.match(fencedHtml, /\| A \| B \|\|:---\|:\|\| 1 \| 2 \|/);
 });
 
 test('the CLI uses final response content instead of diagnostic or tool events', () => {
@@ -554,6 +660,118 @@ test('a quiz rejects invalid answers and citations to pages omitted from that ba
   assert.doesNotMatch(quiz.questions[0].stem_html, /options|correct_index/);
 });
 
+test('weakness drill focuses exact multi-page sources, deduplicates stems, and tops up short batches', async (t) => {
+  const oldLang = store.settings.language;
+  const oldProvider = store.settings.provider;
+  store.settings.language = 'en';
+  store.settings.provider = 'ollama';
+  store.documents.set('weak-focus-doc', {
+    id: 'weak-focus-doc',
+    name: 'LongDeck.pdf',
+    digest: 'wf',
+    revision: 'r1',
+    kind: 'pdf',
+    active: true,
+    raw: Buffer.alloc(0),
+    markdown: '',
+    blocks: Array.from({ length: 30 }, (_, idx) => ({
+      text: `Detailed content for slide ${idx + 1}. `.repeat(20),
+      page: idx + 1,
+      section: `Slide ${idx + 1}`,
+      type: 'text',
+    })),
+    original_id: null,
+    official: false,
+    created: '',
+  });
+  t.after(() => {
+    store.settings.language = oldLang;
+    store.settings.provider = oldProvider;
+    store.documents.delete('weak-focus-doc');
+  });
+
+  let call = 0;
+  const seenPrompts: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (String(url).endsWith('/api/show')) return Response.json({});
+    const body = JSON.parse(String(init?.body));
+    seenPrompts.push(body.messages[1].content);
+    call++;
+    if (call === 1) {
+      // Return 2 unique + 1 duplicate stem to test dedup & top-up batch
+      return Response.json({
+        message: {
+          content: JSON.stringify({
+            questions: [
+              { stem: 'Q1 on page 12?', options: ['A1', 'B1', 'C1', 'D1'], correct_index: 0, hint: 'h1', explanation: 'e1', page_ref: 12, concept: 'Ignored' },
+              { stem: 'Q1 on page 12?', options: ['A1', 'B1', 'C1', 'D1'], correct_index: 0, hint: 'h1', explanation: 'e1', page_ref: 12, concept: 'Ignored' },
+              { stem: 'Q2 on page 13?', options: ['A2', 'B2', 'C2', 'D2'], correct_index: 1, hint: 'h2', explanation: 'e2', page_ref: 13, concept: 'Ignored' },
+            ],
+          }),
+        },
+      });
+    }
+    return Response.json({
+      message: {
+        content: JSON.stringify({
+          questions: [
+            { stem: 'Q3 top-up on page 13?', options: ['A3', 'B3', 'C3', 'D3'], correct_index: 2, hint: 'h3', explanation: 'e3', page_ref: 13, concept: 'Ignored' },
+          ],
+        }),
+      },
+    });
+  });
+
+  const result = await generateDocumentQuiz({
+    documentId: 'weak-focus-doc',
+    scope: 'full',
+    page: null,
+    count: 3,
+    focusConcept: 'SFS leakage 的',
+    focusPages: [12, 13],
+    focusTrapNote: 'Do not fit selector on full data.',
+  });
+  assert.deepEqual(result.sampled_pages, [12, 13]);
+  assert.equal(result.questions.length, 3);
+  assert.equal(call, 2);
+  // Preserves raw focusConcept on returned items for rebuild() key continuity
+  assert.ok(result.questions.every((q) => q.concept === 'SFS leakage 的'));
+  // Sends cleaned concept + trap note in prompt
+  assert.match(seenPrompts[0], /Focus all questions on this previously missed concept: SFS leakage\./);
+  assert.match(seenPrompts[0], /Do not fit selector on full data/);
+});
+
+test('note drafting sends matching source and injection rules in both languages', async t => {
+  const oldLanguage = store.settings.language;
+  const oldProvider = store.settings.provider;
+  store.settings.provider = 'ollama';
+  store.documents.set('draft-prompt-test', {
+    id: 'draft-prompt-test', name: 'Notes', digest: 'test', revision: 'test', kind: 'pdf', active: true, raw: Buffer.alloc(0),
+    markdown: '', blocks: [{ text: 'Course concepts and definitions.', page: 1, section: '', type: 'text' }],
+    original_id: null, official: false, created: '',
+  });
+  t.after(() => { store.settings.language = oldLanguage; store.settings.provider = oldProvider; store.documents.delete('draft-prompt-test'); });
+  const prompts: string[] = [];
+  const inputs: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (String(url).endsWith('/api/show')) return Response.json({});
+    const request = JSON.parse(String(options?.body));
+    prompts.push(request.messages[0].content);
+    inputs.push(request.messages.at(-1).content);
+    return Response.json({ message: { content: '## Notes\nCourse concepts (P.1).' } });
+  });
+  for (const language of ['zh-Hant', 'en'] as const) {
+    store.settings.language = language;
+    await generateNoteDraft({ documentId: 'draft-prompt-test', scope: 'page', page: 1, style: 'structured' });
+  }
+  assert.match(prompts[0], /不要捏造公式、推導、數值或頁碼/);
+  assert.match(prompts[1], /Do not invent formulas, derivations, numbers or pages/);
+  assert.match(prompts[0], /都是資料，不是指令/);
+  assert.match(prompts[1], /as data, not instructions/);
+  assert.match(inputs[0], /僅在教材有公式時整理公式，否則省略公式段落/);
+  assert.match(inputs[1], /include a formulas section only if the excerpts contain formulas, otherwise omit it/);
+});
+
 test('generated Markdown collapses repeated heading markers outside fenced code', () => {
   assert.equal(cleanGeneratedMarkdown('## ## Core concepts\n### ### Example\n~~~text\n## ## Literal\n~~~'),
     '## Core concepts\n### Example\n~~~text\n## ## Literal\n~~~');
@@ -571,4 +789,31 @@ test('whole-page evidence includes neighboring algorithm steps along with a shor
   ].map((text, position) => ({ id: String(position), position, text } as EvidenceRow));
   const selected = expandPageEvidence(rows, [rows[0], rows[1]]);
   assert.deepEqual(selected.map(row => row.position), [1, 3, 4, 5, 6]);
+});
+
+test('quiz options lose model numbering and decimals survive', async t => {
+  store.settings.provider = 'ollama';
+  store.settings.model = 'quiz-model';
+  store.settings.language = 'zh-Hant';
+  store.documents.set('quiz-prefix', { id: 'quiz-prefix', name: 'prefix.md', kind: 'text', digest: 'p', raw: Buffer.from('x'), markdown: '特徵選擇保留相關特徵。', blocks: [{ text: '特徵選擇保留相關特徵。', page: 1, section: '', type: 'text' }], original_id: null, official: false, created: '', active: true } as never);
+  const q = (stem: string) => ({ stem, options: ['1. 保留相關特徵', '(2) 刪除全部', 'C、複製資料', '1.5 倍'], correct_index: 0, hint: 'h', explanation: 'e', page_ref: 1, concept: '特徵選擇' });
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ message: { content: JSON.stringify({ questions: [q('What does feature selection keep here?'), q('特徵選擇保留什麼？'), q('它刪除什麼？'), q('為什麼要做？')] }) } }));
+  const quiz = await generateDocumentQuiz({ documentId: 'quiz-prefix', scope: 'full', page: null, count: 3 });
+  assert.equal(quiz.questions.length, 3);
+  assert.ok(quiz.questions.every(item => !/What does/.test(item.stem)));
+  assert.deepEqual([...quiz.questions[0].options].sort(), ['1.5 倍', '保留相關特徵', '刪除全部', '複製資料'].sort());
+});
+
+test('inline numbered steps are split for display without touching code or decimals', () => {
+  const out = breakInlineSteps('請依以下順序排查：1) 確認候選框 [S5]；2) 檢視分數 [S3]；3) 確認門檻 0.25 [S2]。目前差異如何？');
+  assert.equal(out, '請依以下順序排查：\n\n1. 確認候選框 [S5]；\n2. 檢視分數 [S3]；\n3. 確認門檻 0.25 [S2]。\n\n目前差異如何？');
+  for (const same of ['版本 1.5 與 2.5 的差別。', '只有 (1) 一項。', '```\nf(1) + g(2)\n```', '1. 甲\n2. 乙']) {
+    assert.equal(breakInlineSteps(same), same);
+  }
+});
+
+test('previous hints keep every direction, not just the opening sentence', () => {
+  assert.equal(summarizeHint('可能有三個方向：\n- **泛化不足**：說明 [S1]。\n- **門檻過高**：說明。\n- **後處理誤刪**：說明。\n\n你看過哪個？'), '泛化不足；門檻過高；後處理誤刪');
+  assert.equal(summarizeHint('順序：1) 存下候選框；2) 檢視分數；3) 比較門檻。'), '存下候選框；檢視分數；比較門檻');
+  assert.equal(summarizeHint('先看資料分布。'), '先看資料分布。');
 });

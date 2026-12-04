@@ -4,13 +4,17 @@ import {
   COURSE_COLOR_IDS,
   CalendarEventCategory,
   CalendarEventRecord,
+  CalendarEventSource,
   CourseColorId,
   CourseExamMilestone,
   CoursePlanRecord,
   CourseSchedule,
   CourseWeekPlan,
   FolderRecord,
+  WEEK_TYPES,
   WeekType,
+  WorkspaceType,
+  inferWorkspaceType,
   persistStoreNow,
   store,
 } from './store.js';
@@ -110,7 +114,10 @@ export const COURSE_PALETTE: readonly CourseColorPaletteEntry[] = [
 ] as const;
 
 export const VALID_EVENT_CATEGORIES = new Set<CalendarEventCategory>(['todo', 'deadline', 'exam', 'reminder']);
-const VALID_WEEK_TYPES = new Set<WeekType>(['lecture', 'holiday', 'exam', 'activity']);
+const VALID_WEEK_TYPES = new Set<WeekType>(WEEK_TYPES);
+const MAX_CREATE_WEEKS = 48;
+const MAX_UPDATE_WEEKS = 60;
+const MAX_EXAMS = 40;
 
 export function isValidIsoDate(value: unknown): value is string {
   if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
@@ -161,9 +168,10 @@ export function pickNextCourseColor(excludeCourseId?: string): CourseColorId {
 
 export function ensureCourseSchedule(plan: CoursePlanRecord, index = 0): CourseSchedule {
   const s = plan.schedule;
+  const wsType = inferWorkspaceType(plan);
   return {
     color: normalizeColorId(s?.color, index),
-    weekdays: normalizeWeekdays(s?.weekdays, [1]),
+    weekdays: normalizeWeekdays(s?.weekdays, wsType === 'project' ? [] : [1]),
     start_date_override: isValidIsoDate(s?.start_date_override) ? s.start_date_override : null,
     location: typeof s?.location === 'string' ? s.location.trim().slice(0, 120) : '',
     manual_override: Boolean(s?.manual_override),
@@ -232,7 +240,7 @@ const MONTH_NAME_MAP: Record<string, number> = {
   dec: 12, december: 12,
 };
 
-export function parseExplicitDate(raw: string, fallbackYear?: number): string | null {
+export function parseExplicitDate(raw: string, fallbackYear?: number, anchorMonth?: number): string | null {
   if (!raw || typeof raw !== 'string') return null;
   const text = raw.normalize('NFKC');
 
@@ -247,7 +255,7 @@ export function parseExplicitDate(raw: string, fallbackYear?: number): string | 
   const zh = text.match(/(20\d{2})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日?/);
   if (zh) {
     const candidate = `${zh[1]}-${pad2(Number(zh[2]))}-${pad2(Number(zh[3]))}`;
-    if (isValidIsoDate(candidate)) return candidate;
+    return isValidIsoDate(candidate) ? candidate : null;
   }
 
   // Sep 8, 2026 / September 8 2026
@@ -272,9 +280,14 @@ export function parseExplicitDate(raw: string, fallbackYear?: number): string | 
 
   // Optional year-less formats when fallbackYear is provided (e.g. "10月15日", "11/12")
   if (fallbackYear && Number.isInteger(fallbackYear)) {
-    const zhShort = text.match(/(\d{1,2})\s*月\s*(\d{1,2})\s*日?/);
-    if (zhShort) {
-      const candidate = `${fallbackYear}-${pad2(Number(zhShort[1]))}-${pad2(Number(zhShort[2]))}`;
+    // M/D is only read at the start of the string so "HW 1/3" or "chapters 3/4" are not taken as dates.
+    const short = text.match(/(\d{1,2})\s*月\s*(\d{1,2})\s*日?/) ||
+      text.trim().match(/^(\d{1,2})\/(\d{1,2})(?=$|\s|\()/);
+    if (short) {
+      const month = Number(short[1]);
+      // A month well before the term start belongs to the next calendar year (e.g. a January final).
+      const year = anchorMonth && month < anchorMonth - 2 ? fallbackYear + 1 : fallbackYear;
+      const candidate = `${year}-${pad2(month)}-${pad2(Number(short[2]))}`;
       if (isValidIsoDate(candidate)) return candidate;
     }
   }
@@ -407,7 +420,15 @@ export interface EditableExamInput {
   notes?: unknown;
 }
 
+export interface EditableStageInput {
+  id?: unknown;
+  name?: unknown;
+  official?: unknown;
+}
+
 export interface CourseMutationPayload {
+  workspace_type?: unknown;
+  kind?: unknown;
   course_title?: unknown;
   summary?: unknown;
   schedule?: {
@@ -417,12 +438,31 @@ export interface CourseMutationPayload {
     location?: unknown;
   };
   weeks?: EditableWeekInput[];
+  stages?: EditableStageInput[];
+  sync_stages?: unknown;
   exams?: EditableExamInput[];
+}
+
+function resolvePayloadWorkspaceType(
+  payload: CourseMutationPayload,
+  fallback?: CoursePlanRecord
+): WorkspaceType {
+  const explicit = payload.workspace_type ?? payload.kind;
+  if (explicit === 'project' || explicit === 'course') return explicit;
+  if (fallback) return inferWorkspaceType(fallback);
+  if (Array.isArray(payload.stages) && (!Array.isArray(payload.weeks) || payload.weeks.length === 0)) {
+    return 'project';
+  }
+  if (Array.isArray(payload.weeks) && payload.weeks.length === 0) {
+    return 'project';
+  }
+  return 'course';
 }
 
 function validateCourseScheduleInput(
   raw: CourseMutationPayload['schedule'],
-  fallback: CourseSchedule
+  fallback: CourseSchedule,
+  workspaceType: WorkspaceType = 'course'
 ): CourseSchedule {
   if (!raw || typeof raw !== 'object') return fallback;
   const color = normalizeColorId(raw.color, COURSE_COLOR_IDS.indexOf(fallback.color));
@@ -434,7 +474,7 @@ function validateCourseScheduleInput(
     const validDays = [...new Set(raw.weekdays.filter((d): d is number => typeof d === 'number' && Number.isInteger(d) && d >= 0 && d <= 6))].sort(
       (a, b) => a - b
     );
-    if (!validDays.length) {
+    if (!validDays.length && workspaceType === 'course') {
       throw new StudyHttpError(422, isEn() ? 'Select at least one class weekday.' : '請至少選擇一個上課星期。');
     }
     weekdays = validDays;
@@ -466,7 +506,7 @@ function validateCourseScheduleInput(
 function validateExamsInput(raw: unknown): CourseExamMilestone[] {
   if (!Array.isArray(raw)) return [];
   const exams: CourseExamMilestone[] = [];
-  for (const item of raw.slice(0, 40)) {
+  for (const item of raw) {
     if (!item || typeof item !== 'object') continue;
     const ex = item as EditableExamInput;
     const title = typeof ex.title === 'string' ? ex.title.replace(/\s+/g, ' ').trim().slice(0, 80) : '';
@@ -477,8 +517,8 @@ function validateExamsInput(raw: unknown): CourseExamMilestone[] {
       date = parseExplicitDate(trimmed) || trimmed;
     }
     const week =
-      typeof ex.week === 'number' && Number.isInteger(ex.week) && ex.week >= 1 && ex.week <= 60 ? ex.week : null;
-    const notes = typeof ex.notes === 'string' ? ex.notes.replace(/\s+/g, ' ').trim().slice(0, 180) : '';
+      typeof ex.week === 'number' && Number.isSafeInteger(ex.week) && ex.week >= 1 ? ex.week : null;
+    const notes = typeof ex.notes === 'string' ? ex.notes.replace(/\r\n?/g, '\n').trim().slice(0, 300) : '';
     exams.push({ title, date, week, notes });
   }
   return exams;
@@ -488,21 +528,31 @@ async function syncOverviewNote(params: {
   existingNoteId: string | null;
   courseTitle: string;
   summary: string;
+  workspaceType?: WorkspaceType;
   weeks: CourseWeekPlan[];
   exams: CourseExamMilestone[];
+  stages?: Array<{ name: string; official?: boolean; material_count?: number }>;
 }): Promise<{ noteId: string; docId: string; updateMode: 'created' | 'updated' | 'appended' }> {
   const en = isEn();
+  const wsType = params.workspaceType || 'course';
   const overviewMarkdown = sanitizeLatexDelimiters(
     buildOverviewMarkdown({
       course_title: params.courseTitle,
       summary: params.summary,
+      workspace_type: wsType,
       weeks: params.weeks,
       exams: params.exams,
+      stages: params.stages,
     })
   );
-  const overviewTitle = en
-    ? `Course Overview · ${params.courseTitle}`
-    : `課程總覽與時程 · ${params.courseTitle}`;
+  const overviewTitle =
+    wsType === 'project'
+      ? en
+        ? `Project Overview · ${params.courseTitle}`
+        : `專案總覽與里程碑 · ${params.courseTitle}`
+      : en
+        ? `Course Overview · ${params.courseTitle}`
+        : `課程總覽與時程 · ${params.courseTitle}`;
 
   const existingOverview = params.existingNoteId ? store.personalNotes.get(params.existingNoteId) : undefined;
   let updateMode: 'created' | 'updated' | 'appended' = 'created';
@@ -513,9 +563,14 @@ async function syncOverviewNote(params: {
   if (existingOverview) {
     const prevDoc = store.documents.get(existingOverview.document_id);
     if (existingOverview.manually_edited && prevDoc) {
-      const heading = en
-        ? `## Course Update (${formatTimestamp()})`
-        : `## 課綱調整（${formatTimestamp()}）`;
+      const heading =
+        wsType === 'project'
+          ? en
+            ? `## Project Update (${formatTimestamp()})`
+            : `## 專案更新（${formatTimestamp()}）`
+          : en
+            ? `## Course Update (${formatTimestamp()})`
+            : `## 課綱調整（${formatTimestamp()}）`;
       finalMarkdown = `${prevDoc.markdown.trimEnd()}\n\n---\n\n${heading}\n\n${overviewMarkdown}`;
       finalTitle = prevDoc.name;
       updateMode = 'appended';
@@ -551,107 +606,178 @@ async function syncOverviewNote(params: {
   return { noteId, docId, updateMode };
 }
 
+function countDocsInFolderSubtree(folderId: string): number {
+  const folderIds = new Set<string>([folderId]);
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const f of store.folders.values()) {
+      if (f.parent_id && folderIds.has(f.parent_id) && !folderIds.has(f.id)) {
+        folderIds.add(f.id);
+        changed = true;
+      }
+    }
+  }
+  let count = 0;
+  for (const doc of store.documents.values()) {
+    if (!doc.active || doc.kind === 'personal') continue;
+    const fId = store.documentInfo.get(doc.id)?.folder_id;
+    if (fId && folderIds.has(fId)) count++;
+  }
+  return count;
+}
+
+function collectCourseStagesSummary(courseId: string, rootFolderId: string | null) {
+  if (!rootFolderId) return [];
+  const reserved = otherCourseFolders(courseId);
+  const byName = new Intl.Collator(undefined, { sensitivity: 'base', numeric: true });
+  return [...store.folders.values()]
+    .filter((f) => f.parent_id === rootFolderId && !reserved.has(f.id))
+    .sort((a, b) => byName.compare(a.name, b.name) || a.id.localeCompare(b.id))
+    .map((f) => ({
+      id: f.id,
+      name: f.name,
+      official: Boolean(f.official),
+      material_count: countDocsInFolderSubtree(f.id),
+    }));
+}
+
 export async function createManualCourse(payload: CourseMutationPayload) {
   const en = isEn();
+  const workspaceType = resolvePayloadWorkspaceType(payload);
+  if (Array.isArray(payload.weeks) && payload.weeks.length > MAX_CREATE_WEEKS) {
+    throw new StudyHttpError(422, en ? `A new course can contain at most ${MAX_CREATE_WEEKS} units.` : `新課程最多可包含 ${MAX_CREATE_WEEKS} 個單元。`);
+  }
+  if (Array.isArray(payload.exams) && payload.exams.length > MAX_EXAMS) {
+    throw new StudyHttpError(422, en ? `A course can contain at most ${MAX_EXAMS} milestones.` : `課程最多可包含 ${MAX_EXAMS} 個里程碑。`);
+  }
   const courseTitle =
     typeof payload.course_title === 'string'
       ? payload.course_title.replace(/\s+/g, ' ').trim().slice(0, 80)
       : '';
   if (!courseTitle) {
-    throw new StudyHttpError(422, en ? 'Please enter a course title.' : '請輸入課程名稱。');
+    throw new StudyHttpError(
+      422,
+      workspaceType === 'project'
+        ? (en ? 'Please enter a project name.' : '請輸入專案名稱。')
+        : (en ? 'Please enter a course title.' : '請輸入課程名稱。')
+    );
   }
   const summary =
     typeof payload.summary === 'string' ? payload.summary.replace(/\s+/g, ' ').trim().slice(0, 320) : '';
 
   const defaultSchedule: CourseSchedule = {
     color: pickNextCourseColor(),
-    weekdays: [1],
+    weekdays: workspaceType === 'project' ? [] : [1],
     start_date_override: null,
     location: '',
     manual_override: true,
   };
-  const schedule = validateCourseScheduleInput(payload.schedule, defaultSchedule);
+  const schedule = validateCourseScheduleInput(payload.schedule, defaultSchedule, workspaceType);
 
   const rootFolder: FolderRecord = { id: uuidHex(), name: courseTitle, parent_id: null };
   store.folders.set(rootFolder.id, rootFolder);
 
-  const rawWeeks = Array.isArray(payload.weeks) && payload.weeks.length
-    ? payload.weeks
-    : [
-        {
-          week_number: 1,
-          label: 'Week 1',
-          title: en ? 'Course Introduction' : '課程介紹與導論',
-          week_type: 'lecture' as WeekType,
-          topics: [],
-          objectives: [],
-          milestone: null,
-        },
-      ];
-
-  const usedNumbers = new Set<number>();
-  let nextNum = 1;
   const weeks: CourseWeekPlan[] = [];
   const createdFolders: string[] = [];
+  const createdStages: Array<{ id: string; name: string; official: boolean }> = [];
 
-  for (const item of rawWeeks.slice(0, 48)) {
-    const title = typeof item?.title === 'string' ? item.title.replace(/\s+/g, ' ').trim().slice(0, 120) : '';
-    if (!title) continue;
-    let weekNum =
-      typeof item.week_number === 'number' && Number.isInteger(item.week_number) && item.week_number >= 1
-        ? item.week_number
-        : nextNum;
-    while (usedNumbers.has(weekNum)) weekNum++;
-    usedNumbers.add(weekNum);
-    nextNum = Math.max(nextNum, weekNum + 1);
+  if (workspaceType === 'project') {
+    const rawStages = Array.isArray(payload.stages) ? payload.stages : [];
+    const seenNames = new Set<string>();
+    for (const st of rawStages) {
+      if (!st || typeof st !== 'object') continue;
+      const name = typeof st.name === 'string' ? st.name.replace(/\s+/g, ' ').trim().slice(0, 80) : '';
+      if (!name) continue;
+      const key = normalizeFolderKey(name);
+      if (seenNames.has(key)) continue;
+      seenNames.add(key);
+      const official = Boolean(st.official);
+      const id = uuidHex();
+      store.folders.set(id, { id, name, parent_id: rootFolder.id, official });
+      createdFolders.push(name);
+      createdStages.push({ id, name, official });
+    }
+  } else {
+    const rawWeeks = Array.isArray(payload.weeks) && payload.weeks.length
+      ? payload.weeks
+      : [
+          {
+            week_number: 1,
+            label: 'Week 1',
+            title: en ? 'Course Introduction' : '課程介紹與導論',
+            week_type: 'lecture' as WeekType,
+            topics: [],
+            objectives: [],
+            milestone: null,
+          },
+        ];
 
-    const label =
-      typeof item.label === 'string' && item.label.trim()
-        ? item.label.replace(/\s+/g, ' ').trim().slice(0, 32)
-        : `Week ${weekNum}`;
-    const weekType: WeekType = VALID_WEEK_TYPES.has(item.week_type as WeekType)
-      ? (item.week_type as WeekType)
-      : 'lecture';
-    const requiresMaterial = weekType === 'lecture';
-    const topics = cleanStringArray(item.topics, 8, 140);
-    const objectives = requiresMaterial ? cleanStringArray(item.objectives, 4, 160) : [];
-    const milestone =
-      typeof item.milestone === 'string' && item.milestone.trim()
-        ? item.milestone.replace(/\s+/g, ' ').trim().slice(0, 160)
-        : null;
+    const usedNumbers = new Set<number>();
+    let nextNum = 1;
 
-    let folderId: string | null = null;
-    let folderName: string | null = null;
-    if (requiresMaterial) {
-      folderId = uuidHex();
-      folderName = `${label} ${title}`.trim().slice(0, 80);
-      store.folders.set(folderId, { id: folderId, name: folderName, parent_id: rootFolder.id });
-      createdFolders.push(folderName);
+    for (const item of rawWeeks) {
+      const title = typeof item?.title === 'string' ? item.title.replace(/\s+/g, ' ').trim().slice(0, 120) : '';
+      if (!title) continue;
+      let weekNum =
+        typeof item.week_number === 'number' && Number.isInteger(item.week_number) && item.week_number >= 1
+          ? item.week_number
+          : nextNum;
+      while (usedNumbers.has(weekNum)) weekNum++;
+      usedNumbers.add(weekNum);
+      nextNum = Math.max(nextNum, weekNum + 1);
+
+      const label =
+        typeof item.label === 'string' && item.label.trim()
+          ? item.label.replace(/\s+/g, ' ').trim().slice(0, 32)
+          : `Week ${weekNum}`;
+      const weekType: WeekType = VALID_WEEK_TYPES.has(item.week_type as WeekType)
+        ? (item.week_type as WeekType)
+        : 'lecture';
+      const requiresMaterial = weekType === 'lecture';
+      const topics = cleanStringArray(item.topics, 8, 140);
+      const objectives = requiresMaterial ? cleanStringArray(item.objectives, 4, 160) : [];
+      const milestone =
+        typeof item.milestone === 'string' && item.milestone.trim()
+          ? item.milestone.replace(/\s+/g, ' ').trim().slice(0, 160)
+          : null;
+
+      let folderId: string | null = null;
+      let folderName: string | null = null;
+      if (requiresMaterial) {
+        folderId = uuidHex();
+        folderName = `${label} ${title}`.trim().slice(0, 80);
+        store.folders.set(folderId, { id: folderId, name: folderName, parent_id: rootFolder.id });
+        createdFolders.push(folderName);
+      }
+
+      weeks.push({
+        week_number: weekNum,
+        label,
+        title,
+        week_type: weekType,
+        requires_material: requiresMaterial,
+        folder_id: folderId,
+        folder_name: folderName,
+        topics,
+        objectives,
+        milestone,
+      });
     }
 
-    weeks.push({
-      week_number: weekNum,
-      label,
-      title,
-      week_type: weekType,
-      requires_material: requiresMaterial,
-      folder_id: folderId,
-      folder_name: folderName,
-      topics,
-      objectives,
-      milestone,
-    });
+    weeks.sort((a, b) => a.week_number - b.week_number);
   }
 
-  weeks.sort((a, b) => a.week_number - b.week_number);
   const exams = validateExamsInput(payload.exams);
 
   const overview = await syncOverviewNote({
     existingNoteId: null,
     courseTitle,
     summary,
+    workspaceType,
     weeks,
     exams,
+    stages: createdStages.map((s) => ({ name: s.name, official: s.official, material_count: 0 })),
   });
 
   const plan: CoursePlanRecord = {
@@ -659,8 +785,12 @@ export async function createManualCourse(payload: CourseMutationPayload) {
     root_folder_id: rootFolder.id,
     course_title: courseTitle,
     summary,
-    source_name: en ? 'Manual Course Plan' : '手動建立課程',
+    source_name:
+      workspaceType === 'project'
+        ? (en ? 'Manual Project' : '建立專案')
+        : (en ? 'Manual Course Plan' : '手動建立課程'),
     parser_engine: 'text',
+    workspace_type: workspaceType,
     overview_note_id: overview.noteId,
     overview_document_id: overview.docId,
     weeks,
@@ -670,7 +800,7 @@ export async function createManualCourse(payload: CourseMutationPayload) {
   };
 
   store.coursePlans.set(plan.id, plan);
-  if (!store.calendarSettings.semester_start_date && schedule.start_date_override) {
+  if (workspaceType === 'course' && !store.calendarSettings.semester_start_date && schedule.start_date_override) {
     store.calendarSettings.semester_start_date = schedule.start_date_override;
   }
   persistStoreNow();
@@ -678,6 +808,7 @@ export async function createManualCourse(payload: CourseMutationPayload) {
   return {
     plan,
     created_folders: createdFolders,
+    created_stages: createdStages,
     overview_update_mode: overview.updateMode,
   };
 }
@@ -695,6 +826,14 @@ export async function updateFullCourse(courseId: string, payload: CourseMutation
   if (!previous) {
     throw new StudyHttpError(404, en ? 'Course not found.' : '找不到這門課程。');
   }
+  const maxWeeks = Math.max(MAX_UPDATE_WEEKS, previous.weeks.length);
+  if (Array.isArray(payload.weeks) && payload.weeks.length > maxWeeks) {
+    throw new StudyHttpError(422, en ? `A course update can contain at most ${maxWeeks} units.` : `更新課程最多可包含 ${maxWeeks} 個單元。`);
+  }
+  const maxExams = Math.max(MAX_EXAMS, Array.isArray(previous.exams) ? previous.exams.length : 0);
+  if (Array.isArray(payload.exams) && payload.exams.length > maxExams) {
+    throw new StudyHttpError(422, en ? `A course can contain at most ${maxExams} milestones.` : `課程最多可包含 ${maxExams} 個里程碑。`);
+  }
 
   const courseTitle =
     typeof payload.course_title === 'string' && payload.course_title.trim()
@@ -709,7 +848,8 @@ export async function updateFullCourse(courseId: string, payload: CourseMutation
       : previous.summary;
 
   const existingSchedule = ensureCourseSchedule(previous);
-  const schedule = validateCourseScheduleInput(payload.schedule, existingSchedule);
+  const workspaceType = resolvePayloadWorkspaceType(payload, previous);
+  const schedule = validateCourseScheduleInput(payload.schedule, existingSchedule, workspaceType);
 
   const reservedFolders = otherCourseFolders(previous.id);
   let rootFolder = previous.root_folder_id ? store.folders.get(previous.root_folder_id) : undefined;
@@ -726,10 +866,11 @@ export async function updateFullCourse(courseId: string, payload: CourseMutation
     if (w.folder_id) prevByFolderId.set(w.folder_id, w);
   }
 
+  const existingChildFolders = [...store.folders.values()].filter(
+    (f) => f.parent_id === rootFolder!.id && !reservedFolders.has(f.id)
+  );
   const existingChildFoldersByName = new Map<string, FolderRecord>(
-    [...store.folders.values()]
-      .filter((f) => f.parent_id === rootFolder!.id && !reservedFolders.has(f.id))
-      .map((f) => [normalizeFolderKey(f.name), f])
+    existingChildFolders.map((f) => [normalizeFolderKey(f.name), f])
   );
 
   const assignedFolderIds = new Set<string>();
@@ -741,9 +882,71 @@ export async function updateFullCourse(courseId: string, payload: CourseMutation
   const nextWeeks: CourseWeekPlan[] = [];
   const usedWeekNumbers = new Set<number>();
 
-  if (Array.isArray(payload.weeks)) {
+  if (workspaceType === 'project' && Array.isArray(payload.stages)) {
+    const keptStageIds = new Set<string>();
+    const seenStageNames = new Set<string>();
+    for (const rawStage of payload.stages) {
+      if (!rawStage || typeof rawStage !== 'object') continue;
+      const name = typeof rawStage.name === 'string' ? rawStage.name.replace(/\s+/g, ' ').trim().slice(0, 80) : '';
+      if (!name) continue;
+      const nameKey = normalizeFolderKey(name);
+      if (seenStageNames.has(nameKey)) continue;
+      seenStageNames.add(nameKey);
+      const official = Boolean(rawStage.official);
+      const rawId = typeof rawStage.id === 'string' && rawStage.id ? rawStage.id : null;
+      const matched =
+        (rawId &&
+          !reservedFolders.has(rawId) &&
+          rawId !== rootFolder.id &&
+          !keptStageIds.has(rawId) &&
+          store.folders.get(rawId)?.parent_id === rootFolder.id
+          ? store.folders.get(rawId)
+          : undefined) ||
+        (() => {
+          const byName = existingChildFoldersByName.get(nameKey);
+          return byName && !keptStageIds.has(byName.id) ? byName : undefined;
+        })();
+
+      if (matched) {
+        if (matched.name !== name) {
+          renamedFolders.push({ id: matched.id, from: matched.name, to: name });
+          matched.name = name;
+        }
+        matched.official = official;
+        keptStageIds.add(matched.id);
+        assignedFolderIds.add(matched.id);
+      } else {
+        const id = uuidHex();
+        store.folders.set(id, { id, name, parent_id: rootFolder.id, official });
+        createdFolders.push(name);
+        keptStageIds.add(id);
+        assignedFolderIds.add(id);
+      }
+    }
+
+    if (payload.sync_stages !== false) {
+      for (const child of existingChildFolders) {
+        if (keptStageIds.has(child.id)) continue;
+        for (const info of store.documentInfo.values()) {
+          if (info.folder_id === child.id) {
+            info.folder_id = rootFolder.id;
+            evacuatedFiles++;
+          }
+        }
+        for (const nested of store.folders.values()) {
+          if (nested.parent_id === child.id && nested.id !== rootFolder.id) {
+            nested.parent_id = rootFolder.id;
+          }
+        }
+        store.folders.delete(child.id);
+        removedFolders.push(child.name);
+      }
+    }
+  }
+
+  if (workspaceType === 'course' && Array.isArray(payload.weeks)) {
     let fallbackNum = 1;
-    for (const raw of payload.weeks.slice(0, 60)) {
+    for (const raw of payload.weeks) {
       if (!raw || typeof raw !== 'object') continue;
       const title = typeof raw.title === 'string' ? raw.title.replace(/\s+/g, ' ').trim().slice(0, 120) : '';
       if (!title) continue;
@@ -844,7 +1047,7 @@ export async function updateFullCourse(courseId: string, payload: CourseMutation
       });
     }
     nextWeeks.sort((a, b) => a.week_number - b.week_number);
-  } else {
+  } else if (workspaceType === 'course') {
     for (const w of previous.weeks) {
       if (w.folder_id) assignedFolderIds.add(w.folder_id);
       nextWeeks.push(w);
@@ -877,13 +1080,16 @@ export async function updateFullCourse(courseId: string, payload: CourseMutation
   }
 
   const nextExams = payload.exams !== undefined ? validateExamsInput(payload.exams) : previous.exams;
+  const stageSummaries = workspaceType === 'project' ? collectCourseStagesSummary(previous.id, rootFolder.id) : undefined;
 
   const overview = await syncOverviewNote({
     existingNoteId: previous.overview_note_id,
     courseTitle,
     summary,
+    workspaceType,
     weeks: nextWeeks,
     exams: nextExams,
+    stages: stageSummaries,
   });
 
   const updated: CoursePlanRecord = {
@@ -891,6 +1097,7 @@ export async function updateFullCourse(courseId: string, payload: CourseMutation
     root_folder_id: rootFolder.id,
     course_title: courseTitle,
     summary,
+    workspace_type: workspaceType,
     overview_note_id: overview.noteId,
     overview_document_id: overview.docId,
     weeks: nextWeeks,
@@ -910,6 +1117,102 @@ export async function updateFullCourse(courseId: string, payload: CourseMutation
     removed_folders: removedFolders,
     overview_update_mode: overview.updateMode,
   };
+}
+
+export async function addCourseMilestone(courseId: string, input: EditableExamInput) {
+  const en = isEn();
+  const plan = store.coursePlans.get(courseId);
+  if (!plan) {
+    throw new StudyHttpError(404, en ? 'Workspace not found.' : '找不到這門課程或專案。');
+  }
+  const validated = validateExamsInput([input]);
+  if (!validated.length) {
+    throw new StudyHttpError(422, en ? 'Please enter a milestone title.' : '請輸入里程碑名稱。');
+  }
+  const maxExams = Math.max(MAX_EXAMS, plan.exams.length);
+  if (plan.exams.length >= maxExams) {
+    throw new StudyHttpError(422, en ? `A workspace can contain at most ${maxExams} milestones.` : `最多可包含 ${maxExams} 個里程碑。`);
+  }
+  const nextExams = [...plan.exams, validated[0]];
+  const wsType = inferWorkspaceType(plan);
+  const stageSummaries = wsType === 'project' ? collectCourseStagesSummary(plan.id, plan.root_folder_id) : undefined;
+  const overview = await syncOverviewNote({
+    existingNoteId: plan.overview_note_id,
+    courseTitle: plan.course_title,
+    summary: plan.summary,
+    workspaceType: wsType,
+    weeks: plan.weeks,
+    exams: nextExams,
+    stages: stageSummaries,
+  });
+  plan.exams = nextExams;
+  plan.overview_note_id = overview.noteId;
+  plan.overview_document_id = overview.docId;
+  plan.updated_at = new Date().toISOString();
+  persistStoreNow();
+  return { plan, milestone: validated[0] };
+}
+
+export async function updateCourseMilestoneNotes(courseId: string, examIndex: number, rawNotes: unknown) {
+  const en = isEn();
+  const plan = store.coursePlans.get(courseId);
+  if (!plan) {
+    throw new StudyHttpError(404, en ? 'Workspace not found.' : '找不到這門課程或專案。');
+  }
+  if (!Number.isInteger(examIndex) || examIndex < 0 || examIndex >= plan.exams.length) {
+    throw new StudyHttpError(404, en ? 'Milestone not found.' : '找不到這個里程碑。');
+  }
+  if (typeof rawNotes !== 'string') {
+    throw new StudyHttpError(422, en ? 'Invalid notes format.' : '備註格式不正確。');
+  }
+  const cleanNotes = rawNotes.replace(/\r\n?/g, '\n').trim().slice(0, 300);
+  const nextExams = plan.exams.map((ex, idx) => (idx === examIndex ? { ...ex, notes: cleanNotes } : ex));
+  const wsType = inferWorkspaceType(plan);
+  const stageSummaries = wsType === 'project' ? collectCourseStagesSummary(plan.id, plan.root_folder_id) : undefined;
+  const overview = await syncOverviewNote({
+    existingNoteId: plan.overview_note_id,
+    courseTitle: plan.course_title,
+    summary: plan.summary,
+    workspaceType: wsType,
+    weeks: plan.weeks,
+    exams: nextExams,
+    stages: stageSummaries,
+  });
+  plan.exams = nextExams;
+  plan.overview_note_id = overview.noteId;
+  plan.overview_document_id = overview.docId;
+  plan.updated_at = new Date().toISOString();
+  persistStoreNow();
+  return { plan, milestone: nextExams[examIndex] };
+}
+
+export async function ensureCourseOverviewNote(courseId: string) {
+  const en = isEn();
+  const plan = store.coursePlans.get(courseId);
+  if (!plan) {
+    throw new StudyHttpError(404, en ? 'Workspace not found.' : '找不到這門課程或專案。');
+  }
+  const existingNote = plan.overview_note_id ? store.personalNotes.get(plan.overview_note_id) : undefined;
+  const existingDoc = existingNote ? store.documents.get(existingNote.document_id) : undefined;
+  if (existingNote && existingDoc && existingDoc.active) {
+    return { plan, note_id: existingNote.id, document_id: existingDoc.id, created: false };
+  }
+  const wsType = inferWorkspaceType(plan);
+  const stageSummaries = wsType === 'project' ? collectCourseStagesSummary(plan.id, plan.root_folder_id) : undefined;
+  const overview = await syncOverviewNote({
+    existingNoteId: plan.overview_note_id,
+    courseTitle: plan.course_title,
+    summary: plan.summary,
+    workspaceType: wsType,
+    weeks: plan.weeks,
+    exams: plan.exams,
+    stages: stageSummaries,
+  });
+  plan.overview_note_id = overview.noteId;
+  plan.overview_document_id = overview.docId;
+  plan.updated_at = new Date().toISOString();
+  persistStoreNow();
+  return { plan, note_id: overview.noteId, document_id: overview.docId, created: true };
 }
 
 export function deleteCoursePlan(courseId: string): { deleted: boolean } {
@@ -942,14 +1245,19 @@ export function updateCalendarSettings(input: { semester_start_date?: unknown })
   return store.calendarSettings;
 }
 
-export function createCalendarEvent(input: {
-  title?: unknown;
-  date?: unknown;
-  time?: unknown;
-  category?: unknown;
-  course_id?: unknown;
-  notes?: unknown;
-}): CalendarEventRecord {
+export function createCalendarEvent(
+  input: {
+    title?: unknown;
+    date?: unknown;
+    time?: unknown;
+    category?: unknown;
+    course_id?: unknown;
+    notes?: unknown;
+    source?: unknown;
+    batch_id?: unknown;
+  },
+  deferPersist = false
+): CalendarEventRecord {
   const en = isEn();
   const title = typeof input.title === 'string' ? input.title.replace(/\s+/g, ' ').trim().slice(0, 120) : '';
   if (!title) {
@@ -969,6 +1277,9 @@ export function createCalendarEvent(input: {
       ? input.course_id
       : null;
   const notes = typeof input.notes === 'string' ? input.notes.trim().slice(0, 500) : '';
+  const source: CalendarEventSource =
+    input.source === 'smart_schedule' || input.source === 'quiz_review' ? input.source : 'manual';
+  const batchId = typeof input.batch_id === 'string' && input.batch_id ? input.batch_id.slice(0, 80) : null;
   const now = new Date().toISOString();
 
   const event: CalendarEventRecord = {
@@ -980,11 +1291,13 @@ export function createCalendarEvent(input: {
     course_id: courseId,
     notes,
     completed: false,
+    ...(source !== 'manual' ? { source } : {}),
+    ...(batchId ? { batch_id: batchId } : {}),
     created_at: now,
     updated_at: now,
   };
   store.calendarEvents.set(event.id, event);
-  persistStoreNow();
+  if (!deferPersist) persistStoreNow();
   return event;
 }
 
