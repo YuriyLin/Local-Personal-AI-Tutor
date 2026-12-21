@@ -22,7 +22,6 @@ const state = {
 };
 const labels = {pdf:"原始 PDF",note:"課程筆記",personal:"個人筆記",text:"文字教材"};
 const modes = {hint:"先給提示",concept:"解釋概念",debug:"協助除錯",ask:"直接提問"};
-const stages = {task:"任務理解",data:"資料處理",modeling:"模型建立",submission:"結果提交",review:"檢討改進"};
 const json = data => ({headers:{"Content-Type":"application/json"},body:JSON.stringify(data)});
 
 const technicalErrorPattern = /unexpected token|not valid json|<!doctype|<html|syntaxerror|typeerror|referenceerror|failed to fetch|networkerror|load failed|econnrefused|enotfound|etimedout|aborterror|cannot read propert|undefined is not|json\.parse|fetch failed/i;
@@ -149,8 +148,50 @@ function biiboConfirm(options) {
   titleEl.textContent = title;
   descEl.textContent = message;
   cancelBtn.textContent = cancelLabel;
-  okBtn.textContent = confirmLabel;
-  okBtn.className = tone === "primary" ? "primary" : "biibo-confirm-danger";
+  const setOk = (label, okTone) => {
+    okBtn.textContent = label;
+    okBtn.className = okTone === "primary" ? "primary" : "biibo-confirm-danger";
+  };
+  setOk(confirmLabel, tone);
+
+  // Optional choices: a radio list; the dialog then resolves to the chosen value (or false on cancel).
+  const choicesEl = $("biibo-confirm-choices");
+  const choices = Array.isArray(opts.choices) && opts.choices.length && choicesEl ? opts.choices : null;
+  let chosen = null;
+  if (choicesEl) {
+    choicesEl.replaceChildren();
+    choicesEl.hidden = !choices;
+  }
+  if (choices) {
+    const legend = element("legend", opts.choicesLabel || tr("刪除方式"), "visually-hidden");
+    choicesEl.append(legend);
+    const groupName = `biibo-confirm-choice-${Date.now()}`;
+    const initial = choices.some(c => c.value === opts.defaultChoice) ? opts.defaultChoice : choices[0].value;
+    for (const choice of choices) {
+      const row = element("label", undefined, `biibo-confirm-choice${choice.tone === "danger" ? " is-danger" : ""}`);
+      const input = element("input");
+      input.type = "radio";
+      input.name = groupName;
+      input.value = choice.value;
+      input.checked = choice.value === initial;
+      const text = element("span", undefined, "biibo-confirm-choice-text");
+      text.append(element("span", choice.label, "biibo-confirm-choice-label"));
+      for (const line of [].concat(choice.description || [])) {
+        if (line) text.append(element("span", line, "biibo-confirm-choice-desc"));
+      }
+      input.addEventListener("change", () => {
+        if (!input.checked) return;
+        chosen = choice.value;
+        setOk(choice.confirmLabel || confirmLabel, choice.tone || tone);
+      });
+      row.append(input, text);
+      choicesEl.append(row);
+      if (input.checked) {
+        chosen = choice.value;
+        setOk(choice.confirmLabel || confirmLabel, choice.tone || tone);
+      }
+    }
+  }
 
   return new Promise(resolve => {
     let settled = false;
@@ -167,10 +208,10 @@ function biiboConfirm(options) {
       settled = true;
       cleanup();
       if (dialog.open) dialog.close();
-      resolve(Boolean(result));
+      resolve(choices ? (result || false) : Boolean(result));
     };
     const forceCancel = () => finish(false);
-    const onOk = () => finish(true);
+    const onOk = () => finish(choices ? chosen : true);
     const onCancel = () => finish(false);
     const onDialogCancel = (event) => {
       event.preventDefault();
@@ -192,6 +233,95 @@ function biiboConfirm(options) {
   });
 }
 window.biiboConfirm = biiboConfirm;
+
+// Asks how to delete a course or project (plan only, or with its materials, notes, conversations and
+// quiz history), then deletes it. Resolves to { mode, outcome } or null when cancelled.
+async function biiboDeleteCourse(plan, isProjectOverride) {
+  const isProject = typeof isProjectOverride === "boolean" ? isProjectOverride : plan.workspace_type === "project";
+  const name = plan.course_title || "";
+  const en = english();
+  // The counts only inform the choice; if they cannot be loaded, the dialog still opens.
+  let counts = null;
+  try {
+    const previewUrl = `/api/courses/${encodeURIComponent(plan.id)}/delete-preview`;
+    counts = await parseJson(await api(previewUrl), previewUrl);
+  } catch (error) {
+    console.warn("[course-delete] preview unavailable:", error);
+  }
+  let removes;
+  if (!counts) {
+    removes = en
+      ? "Could not count what will be deleted. Everything filed in this course will be removed."
+      : "無法取得要刪除的數量，屬於這門課的內容都會被刪除。";
+  } else {
+    const parts = [];
+    const add = (n, zh, enOne, enMany) => {
+      if (n > 0) parts.push(en ? `${n} ${n === 1 ? enOne : enMany}` : `${n} ${zh}`);
+    };
+    add(counts.documents, "份教材", "material", "materials");
+    add(counts.notes, "則筆記", "note", "notes");
+    add(counts.turns, "則問答", "chat turn", "chat turns");
+    add(counts.quiz_sessions, "次測驗紀錄", "quiz attempt", "quiz attempts");
+    add(counts.events_deleted, "個排程事件", "scheduled event", "scheduled events");
+    add(counts.folders, "個資料夾", "folder", "folders");
+    removes = parts.length
+      ? (en ? `Deletes ${parts.join(", ")}.` : `會刪除 ${parts.join("、")}。`)
+      : (en ? "Nothing besides the plan is filed under it." : "除了規劃以外，沒有其他屬於它的內容。");
+  }
+  const kept = [];
+  if (counts?.events_unlinked > 0) {
+    kept.push(en ? `${counts.events_unlinked} calendar events you added` : `你自己加的 ${counts.events_unlinked} 個月曆事件`);
+  }
+  if (counts?.kept_outside_notes > 0) {
+    kept.push(en ? `${counts.kept_outside_notes} notes outside it` : `課程外的 ${counts.kept_outside_notes} 則筆記`);
+  }
+  const keepLine = en
+    ? `${kept.length ? `Keeps ${kept.join(" and ")}. ` : ""}A backup is saved first, but this cannot be undone in the app.`
+    : `${kept.length ? `保留${kept.join("與")}。` : ""}會先備份，但無法在程式內復原。`;
+
+  const choice = await biiboConfirm({
+    title: en
+      ? `Delete ${isProject ? "project" : "course"} “${name}”?`
+      : `刪除${isProject ? "專案" : "課程"}「${name}」？`,
+    message: "",
+    choicesLabel: tr("刪除方式"),
+    choices: [
+      {
+        value: "plan",
+        label: isProject ? tr("只移除專案規劃") : tr("只移除課程規劃"),
+        description: en
+          ? "Materials, notes, folders and conversations are kept."
+          : "教材、筆記、資料夾與對話都會保留。",
+        confirmLabel: tr("移除規劃")
+      },
+      {
+        value: "content",
+        label: tr("連同內容一起刪除"),
+        description: [removes, keepLine],
+        confirmLabel: tr(isProject ? "刪除專案與內容" : "刪除課程與內容"),
+        tone: "danger"
+      }
+    ],
+    defaultChoice: "plan",
+    cancelLabel: tr("取消")
+  });
+  if (!choice) return null;
+  const endpoint = `/api/courses/${encodeURIComponent(plan.id)}${choice === "content" ? "?with_content=1" : ""}`;
+  const outcome = await parseJson(await api(endpoint, { method: "DELETE" }), endpoint);
+  return { mode: choice, outcome };
+}
+window.biiboDeleteCourse = biiboDeleteCourse;
+
+// After a course was deleted with its content: drop the open reader and chat if they went with it.
+window.refreshLibraryAfterCourseDelete = async () => {
+  await refreshDocuments();
+  const openDoc = state.document || window.reader?.doc?.id || "";
+  if (openDoc && !state.documents.some(d => d.id === openDoc)) window.clearActiveReader?.();
+  await refreshChats();
+  const stillThere = state.conversation && state.chats.some(c => c.id === state.conversation);
+  await changeChat(stillThere ? state.conversation : "");
+  if (typeof window.refreshCoursesView === "function") await window.refreshCoursesView();
+};
 let errorTimer;
 function report(error, fallback) {
   window.clearTimeout(errorTimer);
@@ -456,6 +586,17 @@ const detailWarnings = [
   "Some earlier conversation was omitted due to the context limit."
 ];
 
+function createTutorHead() {
+  const head = element("div", undefined, "turn-tutor-head");
+  const avatar = element("img", undefined, "turn-avatar");
+  avatar.src = "/static/assets/biibo-mascot.png";
+  avatar.alt = "";
+  avatar.referrerPolicy = "no-referrer";
+  avatar.addEventListener("error", () => { avatar.style.display = "none"; });
+  head.append(avatar, element("h3", "BIIBO"));
+  return head;
+}
+
 function splitWarning(warning) {
   let rest = warning || "";
   const details = detailWarnings.filter(message => rest.includes(message));
@@ -503,13 +644,7 @@ function showTurns() {
     const userBox = element("div", undefined, "turn-user");
     userBox.append(element("h3", tr("你")), element("p", turn.question));
     const tutorBox = element("div", undefined, "turn-tutor");
-    const tutorHead = element("div", undefined, "turn-tutor-head");
-    const avatar = element("img", undefined, "turn-avatar");
-    avatar.src = "/static/assets/biibo-mascot.png";
-    avatar.alt = "";
-    avatar.referrerPolicy = "no-referrer";
-    avatar.addEventListener("error", () => { avatar.style.display = "none"; });
-    tutorHead.append(avatar, element("h3", "BIIBO"));
+    const tutorHead = createTutorHead();
     if (isGuidedTurn && hintTier && tierBadgeLabels[hintTier]) {
       tutorHead.append(element("span", tr(tierBadgeLabels[hintTier]), `tier-badge tier-${hintTier}`));
     }
@@ -612,7 +747,7 @@ function showTurns() {
       }
       tutorBox.append(bar);
     }
-    w.append(turnLogLine(turn), userBox, tutorBox);
+    w.append(userBox, tutorBox, turnLogLine(turn));
     area.append(w);
   }
   math(area);
@@ -645,12 +780,6 @@ function bindForm(id, listener, status, fallback = "操作暫時無法完成，�
     finally { submit.disabled = false; }
   });
 }
-// The stage stays selected across questions and reloads until changed.
-try { $("stage").value = localStorage.getItem("aita-stage") || ""; } catch { /* Applies to this tab. */ }
-if ($("stage").selectedIndex < 0) $("stage").value = "";
-$("stage").addEventListener("change", () => {
-  try { localStorage.setItem("aita-stage", $("stage").value); } catch { /* Applies to this tab. */ }
-});
 $("chats").addEventListener("change",() => changeChat($("chats").value).catch(report));
 $("new-chat").addEventListener("click",() => changeChat("").catch(report));
 $("clear-selection").addEventListener("click",() => setSelection(""));
@@ -662,13 +791,7 @@ function mountPendingTurn(questionText) {
   const userBox = element("div", undefined, "turn-user");
   userBox.append(element("h3", tr("你")), element("p", questionText));
   const tutorBox = element("div", undefined, "turn-tutor");
-  const tutorHead = element("div", undefined, "turn-tutor-head");
-  const avatar = element("img", undefined, "turn-avatar");
-  avatar.src = "/static/assets/biibo-mascot.png";
-  avatar.alt = "";
-  avatar.referrerPolicy = "no-referrer";
-  avatar.addEventListener("error", () => { avatar.style.display = "none"; });
-  tutorHead.append(avatar, element("h3", "BIIBO"));
+  const tutorHead = createTutorHead();
   const stages = element("div", undefined, "thinking-stages");
   const mascotFrame = element("div", undefined, "thinking-mascot-frame");
   mascotFrame.setAttribute("aria-hidden", "true");
@@ -728,7 +851,6 @@ async function requestNextHintTier(sourceTurn) {
       scope: sourceTurn.scope ?? null,
       course_id: sourceTurn.course_id ?? ($("search-scope")?.value === "course" ? ($("active-course")?.value || null) : null),
       mode: sourceTurn.mode,
-      stage: sourceTurn.stage || $("stage").value || null,
       escalate_from_turn_id: sourceTurn.turn_id
     });
     replied = true;
@@ -777,7 +899,7 @@ bindForm("ask",async () => {
     const courseId = !quizQuestion && $("search-scope").value === "course" ? ($("active-course")?.value || null) : null;
     const reply = await post("/api/ask",{
       question:questionText,conversation_id:state.conversation||null,
-      scope:quizQuestion ? null : state.selected||null,course_id:courseId,mode:$("mode").value,stage:$("stage").value||null,
+      scope:quizQuestion ? null : state.selected||null,course_id:courseId,mode:$("mode").value,
       quiz_question:quizQuestion ? { session_id: quizQuestion.session_id, q_id: quizQuestion.q_id } : null
     });
     if (courseId && reply.course_id !== courseId) {
@@ -859,6 +981,7 @@ async function uploadMaterialFiles(files, options = {}) {
       for (let retry = 0; retry < 5; retry++) {
         try {
           await api("/api/import", { method: "POST", body: buildForm() });
+          options.onUploaded?.(file);
           break;
         } catch (err) {
           if (err?.status === 429 && retry < 4) {
@@ -1427,8 +1550,8 @@ const RUNTIME_BASE_TICKS = [2048, 4096, 8192, 16384, 32768, 65536];
 const RUNTIME_OUTPUT_PRESETS = [512, 1024, 2048, 4096];
 
 let runtimeRequest = 0;
-let runtimeCapabilities = {
-  provider_group: "local",
+const blankRuntimeCapabilities = (providerGroup = "local", index = null) => ({
+  provider_group: providerGroup,
   context_limit: null,
   input_limit: null,
   output_limit: null,
@@ -1436,8 +1559,9 @@ let runtimeCapabilities = {
   known_output_limit: null,
   can_chat: null,
   recommended: null,
-  index: null,
-};
+  index,
+});
+let runtimeCapabilities = blankRuntimeCapabilities();
 
 const runtimeState = {
   mode: "auto",
@@ -1683,17 +1807,7 @@ async function refreshRuntimeLimit() {
   const model = getSelectedModelValue();
   const provider = state.draftProvider || state.provider;
   if (!model) {
-    runtimeCapabilities = {
-      provider_group: state.draftGroup || "local",
-      context_limit: null,
-      input_limit: null,
-      output_limit: null,
-      known_context_limit: null,
-      known_output_limit: null,
-      can_chat: null,
-      recommended: null,
-      index: runtimeCapabilities.index,
-    };
+    runtimeCapabilities = blankRuntimeCapabilities(state.draftGroup || "local", runtimeCapabilities.index);
     syncRuntimeFields();
     return;
   }
@@ -1714,17 +1828,7 @@ async function refreshRuntimeLimit() {
     syncRuntimeFields();
   } catch {
     if (seq === runtimeRequest) {
-      runtimeCapabilities = {
-        ...runtimeCapabilities,
-        provider_group: state.draftGroup || "local",
-        context_limit: null,
-        input_limit: null,
-        output_limit: null,
-        known_context_limit: null,
-        known_output_limit: null,
-        can_chat: null,
-        recommended: null,
-      };
+      runtimeCapabilities = blankRuntimeCapabilities(state.draftGroup || "local", runtimeCapabilities.index);
       syncRuntimeFields();
     }
   }
@@ -2094,7 +2198,7 @@ function recordDate(created) {
   }).format(date) };
 }
 
-// Time and AI CUP stage of one logged turn; older turns have neither.
+// Time of one logged turn; older turns may have none.
 function turnLogLine(turn) {
   const date = recordDate(turn.created_at);
   const line = element("p", undefined, "turn-log");
@@ -2103,7 +2207,6 @@ function turnLogLine(turn) {
     time.dateTime = date.iso;
     line.append(time);
   } else line.append(element("span", tr("時間未記錄")));
-  line.append(element("span", "· " + tr(stages[turn.stage] || "階段未標記")));
   return line;
 }
 
@@ -2151,9 +2254,9 @@ async function previewRecord(item, kind, trigger) {
       view.replaceChildren(previewMessage(tr("匯入紀錄"), result.html, result.content, "tutor"));
     } else if (result.length) {
       view.replaceChildren(...result.flatMap(turn => [
-        turnLogLine(turn),
         previewMessage(tr("你"), turn.question_html, turn.question, "you"),
         previewMessage(tr("BIIBO 助教"), turn.html, turn.answer, "tutor"),
+        turnLogLine(turn),
       ]));
     } else {
       showRecordMessage(tr("這筆對話尚無問答。"));
@@ -2402,7 +2505,8 @@ function enhanceBrandSelect(select) {
     const spaceBelow = window.innerHeight - rect.bottom;
     const spaceAbove = rect.top;
     const needed = Math.min(240, menu.scrollHeight + 12);
-    wrap.classList.toggle("drop-up", spaceBelow < needed && spaceAbove > spaceBelow);
+    // data-drop="up" pins the menu above, for selects at the bottom of a clipped dialog.
+    wrap.classList.toggle("drop-up", select.dataset.drop === "up" || (spaceBelow < needed && spaceAbove > spaceBelow));
     openSelectCloser = close;
     const active = menu.querySelector('[aria-selected="true"]') || menu.firstElementChild;
     active?.scrollIntoView({ block: "nearest" });
@@ -2462,4 +2566,4 @@ document.addEventListener("keydown", e => {
   if (e.key === "Escape" && openSelectCloser) openSelectCloser();
 });
 
-for (const select of document.querySelectorAll("select:not(#format)")) enhanceBrandSelect(select);
+for (const select of document.querySelectorAll("select")) enhanceBrandSelect(select);

@@ -86,8 +86,6 @@ const JS_THROW_RE = /\bthrow[ \t]+new[ \t]+[A-Za-z_$][\w$]*[ \t]*\(/;
 const JS_CLOSE_BRACE_RE = /^[ \t]*\}[ \t]*(?:else\b|catch\b|finally\b|;)?[ \t]*$/;
 const JS_EXPORT_OBJ_OPEN_RE = /^[ \t]*export[ \t]+default[ \t]+\{[ \t]*(?:\/\/.*)?$/;
 const JS_CLOSE_CALL_BRACE_RE = /^[ \t]*[}\]][ \t]*(?:\)[ \t]*)+[,;]?[ \t]*(?:\/\/.*)?$/;
-const JS_BARE_CALL_OPEN_RE =
-  /^[ \t]*(?:(?:export[ \t]+default|return|await)[ \t]+)*[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\([ \t]*(?:\/\/.*)?$/;
 
 const ASSIGN_RE = /^[ \t]*([A-Za-z_][\w.\[\]]*)[ \t]*(?:\+=|-=|\*=|\/=|:=|=(?![=>]))[ \t]*(.+)$/;
 const METHOD_CALL_STMT_RE =

@@ -54,6 +54,37 @@ function normalizeLanguage(language?: string): 'zh-Hant' | 'en' {
   return language === 'en' ? 'en' : 'zh-Hant';
 }
 
+/** The answer text of a few-shot example, as the model sees it in the prompt. */
+export function exampleAnswerText(example: GuidedFewShotExample): string {
+  try {
+    const parsed = JSON.parse(example.responseJson) as { answer?: unknown };
+    return typeof parsed.answer === 'string' ? parsed.answer : '';
+  } catch {
+    return '';
+  }
+}
+
+function characterBigrams(text: string): Set<string> {
+  const chars = [...text.replace(/\[S\d+\]/g, '').replace(/[\s\p{P}\p{S}]+/gu, '').toLowerCase()];
+  const grams = new Set<string>();
+  for (let i = 0; i + 1 < chars.length; i++) grams.add(chars[i] + chars[i + 1]);
+  return grams;
+}
+
+/**
+ * True when an answer is mostly a copy of a few-shot example. Small models sometimes return
+ * the example verbatim, citations included, which would otherwise pass citation checks.
+ */
+export function copiesExample(answer: string, exampleAnswer: string, threshold = 0.7): boolean {
+  const answerGrams = characterBigrams(answer);
+  if (answerGrams.size < 30) return false;
+  const exampleGrams = characterBigrams(exampleAnswer);
+  if (exampleGrams.size < 30) return false;
+  let shared = 0;
+  for (const gram of answerGrams) if (exampleGrams.has(gram)) shared++;
+  return shared / answerGrams.size >= threshold;
+}
+
 export const GUIDED_EXAMPLES: readonly GuidedFewShotExample[] = [
   // ============================================================================
   // General ML — Traditional Chinese (zh-Hant)

@@ -1,14 +1,15 @@
 "use strict";
 
 const uiStrings = Object.fromEntries(`
-AI CUP 階段|AI CUP stage
-階段未標記|No stage
-任務理解|Task
-資料處理|Data
-模型建立|Modeling
-結果提交|Submission
-檢討改進|Review
 時間未記錄|Time not recorded
+確認上課日期|Check the class dates
+開學日（第 1 週）|First day of class (Week 1)
+上課星期|Class days
+考試與截止日|Exams and deadlines
+不安排的星期（選填）|Days to keep free (optional)
+準備匯入的檔案|Files to import
+請先貼上時程文字。|Paste a timeline first.
+時程文字過長，請分段貼上。|The timeline is too long. Paste it in parts.
 BIIBO 智慧排程|BIIBO Smart Schedule
 錯題複習建議|Weakness Review Plan
 產生複習建議|Generate review suggestions
@@ -20,6 +21,13 @@ BIIBO 智慧排程|BIIBO Smart Schedule
 已新增複習事件|Review event added
 複習弱點|Review weak topics
 建立專案|New Project
+專案設定|Project details
+專案色標|Project color
+結構模板與資料分類|Structure template and folders
+例如：機器學習期末專題|e.g. Machine learning final project
+簡述研究目標、競賽指標或背景脈絡，將同步寫入專案總覽筆記…|Goals, metrics or background. Also written to the project overview note…
+例如：繳交初賽預測結果、Final Demo|e.g. Submit preliminary predictions, Final demo
+補充繳交規格、評分指標或注意事項…|Submission format, grading criteria or reminders…
 全部|All
 專案|Projects
 專案 / 競賽|Project / Competition
@@ -134,7 +142,6 @@ MinerU 文件解析與圖片 OCR|MinerU Document Parsing & Image OCR
 還沒有建立任何課程或專案|No courses or projects yet
 匯入課綱 PDF／截圖讓 BIIBO 自動規劃週次課程，或直接建立競賽／專題專案空間。|Import a syllabus PDF or screenshot to plan a weekly course, or create a project workspace with custom categories and milestones.
 使用助教設定中的模型出題。測驗可查看提示與原文，結果會儲存在本機。|Questions use the model selected in Tutor Settings. You can view hints and sources, and results are saved on this device.
-請先在設定選擇 Ollama 模型。|Select an Ollama model in Settings first.
 這道錯題已無法讀取，請從測驗紀錄重新選取。|This missed question is no longer available.
 這份測驗的原始教材已無法讀取。|The material for this quiz is no longer available.
 找不到這份教材待加強的觀念，請重新整理測驗紀錄。|Could not find an active learning gap for this material. Refresh quiz history and try again.
@@ -157,7 +164,6 @@ MinerU 文件解析與圖片 OCR|MinerU Document Parsing & Image OCR
 取消|Cancel
 整份測驗|Full Doc
 弱點強化|Weakness Drill
-確定清除這份教材的全部測驗紀錄？此操作無法復原。|Clear all quiz history for this material? This cannot be undone.
 已清除這份教材的測驗紀錄。|Quiz history for this material was cleared.
 正在讀取測驗紀錄…|Loading quiz history…
 正在儲存測驗結果…|Saving quiz results…
@@ -172,10 +178,8 @@ MinerU 文件解析與圖片 OCR|MinerU Document Parsing & Image OCR
 尚無測驗紀錄。|No quiz history yet.
 針對這題問助教|Ask about this question
 刪除此紀錄|Delete quiz
-確定刪除此測驗紀錄？|Delete this quiz history?
 你的答案|Your answer
 正確答案|Correct answer
-個人課程助教|Personal course tutor
 跳到教材|Skip to the material
 教材庫|Library
 教材清單|Materials
@@ -212,7 +216,6 @@ PDF 實體頁碼|Physical PDF page
 開啟原始 PDF ↗|Open original PDF ↗
 教材內容|Material content
 選擇一份教材|Choose a course material
-閱讀 PDF 或選取教材文字向助教提問。|Read a PDF or select text to ask the tutor.
 選取文字操作|Text selection actions
 畫記樣式|Annotation style
 畫記顏色|Annotation colors
@@ -231,23 +234,18 @@ PDF 實體頁碼|Physical PDF page
 新增|New
 問答紀錄|Conversation history
 這裡會顯示你的提問、助教回覆與來源。也可以先從教材選一段。|Your questions, tutor replies and sources appear here. You can select a passage first.
-取消選取|Clear selection
 教學方式|Teaching mode
 先給提示|Give a hint
 解釋概念|Explain a concept
 協助除錯|Help debug
 不支援文字生成|Text generation unsupported
 筆記標示的原 PDF|Original PDF referenced by note
-自動模式使用預設值。上下文與輸入 token 為保守估算，實際用量依模型而異。|Auto mode uses defaults. Context and input token budgets are estimates and vary by model.
-實際支援的參數取決於模型與供應商；部分模型可能忽略 temperature。本機 CLI 自行控制輸出長度與溫度。|Supported parameters vary by model and provider; some models may ignore temperature. Local CLI tools control their own output length and temperature.
-Top-k 控制初始檢索候選數；同頁或相鄰段落可能作為脈絡加入，最後仍受輸入預算限制。|Top-k controls initial retrieved candidates. Nearby passages may be added as context, subject to the input budget.
 直接提問|Ask directly
 你的問題|Your question
 例如：為什麼驗證集不能用來估計填補值？|For example, why not estimate missing values from the validation set?
 送出問題 →|Send question →
 匯入教材|Import materials
 教材檔案|Course files
-MinerU 解析 ZIP（選填，搭配單一 PDF）|MinerU ZIP (optional, with one PDF)
 筆記的原始 PDF（選填）|Source PDF for a note (optional)
 一般教材|Standalone material
 這份來源是教師發布的正式規定|This source contains official course requirements
@@ -266,9 +264,7 @@ AITA_DENSE_MIN_SIMILARITY 須為 -1 至 1 的數值，本次改用 TF-IDF。|AIT
 預設教學方式|Default teaching mode
 回應語言|Response language
 儲存設定|Save settings
-選擇要匯出的紀錄|Select records to export
 匯出格式|Export format
-下載選取的紀錄|Download selected records
 分類名稱|Folder name
 上層分類|Parent folder
 教材資訊|Material details
@@ -290,16 +286,13 @@ Markdown 內容|Markdown content
 根目錄|Top level
 未分類|Unfiled
 開啟教材|Open material
-編輯概述|Edit summary
 移動教材|Move material
-尚未填寫概述|No summary yet
+載入更多|Load more
 找不到符合條件的教材。|No materials match these filters.
 尚未匯入教材。|No materials imported yet.
 載入教材中…|Loading materials…
 新增筆記|New note
 已儲存筆記|Note saved
-開啟筆記編輯器|Edit note
-查看引用的內容|View source passages
 引用由模型選擇，請核對原文是否支持回答。|Citations are selected by the model. Check whether the passages support the answer.
 查看模型請求中的參考段落|View passages included in the model request
 查看未送出模型的檢索段落|View retrieved passages not sent to the model
@@ -307,13 +300,10 @@ Markdown 內容|Markdown content
 教材段落|Passage
 你|You
 助教|Tutor
-正在找教材並產生回覆…|Finding sources and generating a reply…
 保留問題，可再次送出。|Your question was kept. You can try again.
 排隊中|Queued
 解析中|Parsing
 重試|Retry
-目前沒有互動紀錄。|No interaction records yet.
-請勾選至少一筆紀錄。|Select at least one record.
 正在載入 PDF…|Loading PDF…
 無法顯示原始 PDF。|Could not display the original PDF.
 切換至解析內容|Switch to parsed content
@@ -325,15 +315,9 @@ Markdown 內容|Markdown content
 已移除標記|Annotation removed
 已更新畫記|Annotation updated
 無法取得本機 Ollama 模型。|Could not detect local Ollama models.
-未偵測到本機模型。|No local models found.
-請先開啟原始 PDF 或選擇有 PDF 來源的引用。|Open a PDF or select a citation with a PDF source first.
-解析 ZIP 須搭配一份 PDF。|A parser ZIP must accompany one PDF.
 請填寫筆記標題和內容。|Enter a note title and content.
 找不到資料。|Data not found.
 請輸入分類名稱。|Enter a folder name.
-本機模型回答逾時。請確認 Ollama 的模型狀態後再試。|The local model timed out. Check Ollama and try again.
-本機 Ollama 無法回答。請確認服務及所選模型可用。|Ollama could not reply. Check the service and selected model.
-模型回傳的回答格式無法驗證。請重試或更換模型。|The model returned an invalid response. Retry or select another model.
 語意檢索暫不可用，本次改用 TF-IDF。|Semantic retrieval is unavailable. TF-IDF was used.
 請輸入問題，長程式碼可擷取相關片段。|Enter a question. For long code, include the relevant snippet.
 助教正在回答另一個問題。|The tutor is answering another question.
@@ -343,21 +327,13 @@ PDF 圖片|PDF image
 來源|Source
 問題|Question
 回覆|Answer
-請求未完成|Request did not complete
 放在這裡移動教材或分類|Drop here to move a material or folder
-沒有教材|No materials
-正在偵測本機模型…|Detecting local models…
 正在產生教材概述…|Generating a material summary…
 請先從教材庫選擇一份教材。|Choose a course material from the library first.
 草稿尚未儲存。|Unsaved draft.
-目前使用的模型未出現在偵測結果。|The saved model is not in the detected list.
-找不到可用的 PDF 文字層。|No selectable PDF text layer was found.
 BIIBO 助教|BIIBO Tutor
-閱讀 PDF 或選取教材文字向 BIIBO 助教提問。|Read a PDF or select text to ask BIIBO.
 開始與 BIIBO 一起學習|Start learning with BIIBO
 匯入 PDF、Markdown 或 TXT，BIIBO 會陪你閱讀並標註可追溯來源。|Import PDF, Markdown, or TXT materials. BIIBO helps you read and trace every citation.
-書庫總覽|Library Catalog
-顯示面板|Toggle panes
 教材庫欄寬|Library pane width
 直接將教材檔案拖曳至此|Drop course materials here
 支援 PDF、Markdown（.md）與 TXT，放開即可匯入閱讀；也可以從左側教材庫選擇既有教材。|Supports PDF, Markdown (.md), and TXT. Release to import right away, or pick a file from the left sidebar.
@@ -367,28 +343,18 @@ BIIBO 助教|BIIBO Tutor
 僅支援 PDF、Markdown 或 TXT 檔案。|Only PDF, Markdown, or TXT files are supported.
 選擇檔案或拖曳至此|Choose files or drag here
 支援 PDF、Markdown、TXT（可多選）|Supports PDF, Markdown, TXT (multiple)
-所屬教材類型|Material category
 此類別頂層|Top level of category
-新增子分類|Add subfolder
-目前沒有教材|No files yet
 偵測模型中…|Checking model…
 服務已連線|Connected
-未偵測到本地模型|Local model offline
 點擊開啟模型設定|Click to open model settings
 建議提問|Suggested questions
 正在檢索教材…|Searching materials…
 正在思考回覆…|Thinking through the answer…
 正在整理來源與引用…|Organizing citations…
-收合或展開左側欄|Toggle left sidebar
-收合／展開左側欄|Toggle left sidebar
-收合或展開右側欄|Toggle right sidebar
-收合／展開右側欄|Toggle right sidebar
 無法連線到伺服器，請確認網路與本機服務是否正常運作。|Cannot reach the server. Please check your network or local service.
-目前尚未連線到本機 Ollama 服務，請確認 Ollama 已啟動後再試。|Local Ollama service is not connected. Please start Ollama and try again.
 無法產生預習內容，請檢查所選模型及課程資料後再試。|Could not generate the preview. Check the selected model and course material, then try again.
 無法產生筆記，請檢查所選模型及教材後再試。|Could not generate notes. Check the selected model and material, then try again.
 無法產生測驗，請檢查所選模型及教材後再試。|Could not generate the quiz. Check the selected model and material, then try again.
-無法連線至本機 Ollama 服務，請確認 Ollama 已啟動後再點擊重新偵測。|Cannot connect to local Ollama. Please make sure Ollama is running and try refreshing.
 目前無法取得本機 Ollama 模型清單，請確認本機服務已啟動。|Unable to load local Ollama models. Please check that Ollama is running.
 服務暫時忙碌或無法連線，請稍後再試。|The service is temporarily unavailable. Please try again shortly.
 找不到對應的教材或資料，請重新整理後再試。|The requested material or item could not be found. Please refresh and try again.
@@ -415,8 +381,6 @@ BIIBO 助教|BIIBO Tutor
 開啟課程總覽筆記|Open course overview note
 教材搜尋範圍|Material search scope
 目前課程|Current course
-全部教材|All materials
-此紀錄未標記課程，無法確認檢索範圍。|This record has no course label, so its search scope cannot be verified.
 伺服器未確認課程檢索範圍，請重新啟動後端。|The server did not confirm the course search scope. Restart the backend.
 查看詳情|View details
 備註|Notes
@@ -446,11 +410,9 @@ Fast 模式|Fast mode
 匯入原始 PDF|Import original PDF
 匯入課程筆記|Import course notes
 新增個人筆記|New personal note
-匯入文字教材|Import text material
 僅選擇 PDF 檔案（可多選）|Choose PDF files (multiple)
 支援 Markdown、TXT（可多選）|Supports Markdown, TXT (multiple)
 課程筆記需搭配一份原始 PDF，請先匯入原始 PDF 教材。|Course notes must be linked to an original PDF. Please import a PDF first.
-個人筆記需關聯一份原始 PDF，請先匯入原始 PDF 教材。|Personal notes must be linked to an original PDF. Please import a PDF first.
 課程教材|Course materials
 所屬區塊|Section
 匯入課程教材|Import course material
@@ -503,12 +465,10 @@ Fast 模式|Fast mode
 未指定教材|No linked material
 目前沒有對話紀錄。|No conversations yet.
 匯入紀錄|Imported record
-BIIBO 助教|BIIBO Tutor
 自動歸類|Auto-classify
 歸檔中…|Filing…
 無法自動歸檔。|Could not auto-file materials.
 上傳課綱或貼上內容，由 BIIBO 建立授課週次分類和課程總覽筆記。|Upload or paste your syllabus to create lecture folders and a course overview note.
-切換課程|Switch course
 更新課綱|Update syllabus
 課程名稱（選填）|Course name (optional)
 匯入這門課的教材|Import course materials
@@ -517,12 +477,10 @@ BIIBO 助教|BIIBO Tutor
 找不到這門課程。|Course not found.
 正在更新這門課程。|This course is already being updated.
 課綱匯入需要支援多課程的 BIIBO 服務。請重新載入頁面或重啟服務。|Syllabus import requires a BIIBO server with multiple-course support. Reload the page or restart the server.
-管理已儲存的對話|Manage saved conversations
 全選|Select all
 已選 0 筆|0 selected
 批量匯出|Export selected
 批量刪除|Delete selected
-目前沒有對話紀錄。|No conversations yet.
 請勾選至少一筆對話。|Select at least one conversation.
 無法刪除所選對話，請稍後再試。|Could not delete the selected conversations. Please try again.
 收合左側欄|Collapse left sidebar
@@ -548,12 +506,10 @@ BIIBO 幫你寫草稿|Draft with BIIBO
 附加到筆記尾端|Append to end
 重新生成|Regenerate
 歸檔分類（選填）|Target folder (optional)
-上傳課程大綱 · AI 初步規劃|Upload Syllabus · AI Planning
 開始 AI 規劃|Start AI planning
 讀取課綱內容（支援 PDF、截圖與純文字）|Read syllabus content (PDF, images, or text)
 依課綱整理單元、授課分類與考試時程|Organize units, lecture folders, and exam dates
 建立分類資料夾與置頂課程總覽筆記|Create course folders and pinned overview note
-選擇課綱檔案或拖曳至此|Choose syllabus file or drag here
 課後自測 Q&A|Self-Test Q&A
 測驗範圍|Quiz scope
 整份 PDF|Full PDF
@@ -570,17 +526,13 @@ BIIBO 幫你寫草稿|Draft with BIIBO
 測驗完成|Quiz complete
 建議再複習的概念|Concepts to review
 把錯題加入筆記|Save misses to notes
-針對弱點問 BIIBO|Ask BIIBO about gaps
 再測一次|Try again
-保持開啟|Keep open
 尚缺講義|Missing slides
 課綱檔案或截圖（PDF / 圖片 / MD / TXT）|Syllabus file or image (PDF / Image / MD / TXT)
 選擇檔案、圖片或拖曳至此|Choose file, image, or drag here
 支援 PDF、PNG/JPG/WebP 截圖、Markdown、TXT|Supports PDF, PNG/JPG/WebP images, Markdown, TXT
 或直接貼上課綱文字／剪貼簿截圖（Ctrl+V / Cmd+V）|Or paste syllabus text / clipboard screenshot (Ctrl+V / Cmd+V)
 移除圖片|Remove image
-由 BIIBO 幫你出題，卡關可先看解題提示，並附上原文頁碼；中途跳回講義對照時會自動保留作答進度。|BIIBO creates the quiz for you with step-by-step hints and source page references; jumping back to the slides automatically saves your progress.
-上傳 PDF 或課綱截圖後，由 BIIBO 讀取內容並建立授課週次分類與置頂總覽筆記；放假、純考試與互評週會自動略過空資料夾，不誤報缺講義。|Upload a PDF or syllabus screenshot and BIIBO will organize lecture folders and a pinned course overview—while automatically skipping holidays, exams, and review weeks.
 AI 模型引擎|AI model engine
 模型引擎類型|Engine category
 模型引擎來源|Model provider
@@ -602,7 +554,6 @@ AI 模型引擎|AI model engine
 課程總覽|Course overview
 跨課程月行事曆|Multi-course calendar
 還沒有建立任何課程|No courses yet
-匯入課綱 PDF／截圖讓 BIIBO 自動辨識上課星期與每週單元，或直接手動建立一門新課程。|Import a syllabus PDF or screenshot for BIIBO to detect class weekdays and weekly units, or create a course manually.
 上個月|Previous month
 下個月|Next month
 今天|Today
@@ -625,11 +576,18 @@ AI 模型引擎|AI model engine
 例如：資電館 204 · 13:20–16:20|e.g. Room 204 · 13:20–16:20
 例如：資料科學導論|e.g. Introduction to Data Science
 修改週次標題會同步更新側邊欄資料夾名稱；刪除含講義或筆記的週次時，檔案將自動退回課程根目錄保存，不會遺失。|Renaming a week updates its sidebar folder automatically; deleting a week moves any PDFs or notes safely back to the course root folder.
-若填寫明確日期（YYYY-MM-DD），月行事曆將優先以該日期顯示；否則依對應週次自動換算。|Explicit dates (YYYY-MM-DD) appear directly on the calendar; otherwise dates are mapped from the week number.
 ＋ 新增週次|+ Add week
 ＋ 新增里程碑|+ Add milestone
 刪除課程規劃|Delete course plan
-取消|Cancel
+刪除方式|Delete option
+只移除專案規劃|Remove the project plan only
+只移除課程規劃|Remove the course plan only
+移除規劃|Remove plan
+連同內容一起刪除|Also delete its content
+刪除專案與內容|Delete project and content
+刪除課程與內容|Delete course and content
+已刪除專案與內容|Project and its content deleted
+已刪除課程與內容|Course and its content deleted
 儲存變更|Save changes
 新增自訂事件|New custom event
 編輯自訂事件|Edit custom event
@@ -679,23 +637,9 @@ AI 模型引擎|AI model engine
 Tier 1 · 方向引導|Tier 1 · Directional Guidance
 Tier 2 · 方法建議|Tier 2 · Method Suggestions
 Tier 3 · 少量程式碼|Tier 3 · Minimal Code Snippet
-Output Check ✓ 合規|Output Check ✓ Compliant
-Output Check ↺ 已自動攔截並重寫|Output Check ↺ Auto-intercepted & Rewritten
-Output Check ⚠ 已移除違規程式碼|Output Check ⚠ Violating Code Removed
-查看 Output Check 攔截細節|View Output Check interception details
 需要更多提示 → Tier 2 方法建議|Need more hints → Tier 2 Method Suggestions
 需要程式片段 → Tier 3 少量範例|Need a code snippet → Tier 3 Minimal Example
 已達最高提示層級 (Tier 3)|Maximum hint tier reached (Tier 3)
-自動重試次數|Auto-retries used
-有效程式行數|Effective code lines
-此層級不允許出現程式碼區塊|Code blocks are not allowed at this hint tier
-程式碼片段超過允許行數上限|Code snippet exceeds maximum allowed lines
-偵測到完整函式實作|Complete function implementation detected
-偵測到完整腳本或訓練主流程|Full script or main training flow detected
-code_block_not_allowed|Code blocks are not allowed at this hint tier
-code_lines_exceeded|Code snippet exceeds maximum allowed lines
-complete_function_detected|Complete function implementation detected
-full_script_detected|Full script or main training flow detected
 `.trim().split("\n").map(line => line.split("|")));
 
 let interfaceLanguage;

@@ -1,12 +1,10 @@
 import crypto from 'node:crypto';
 import {
   addUtcDays,
+  countDocsInFolderSubtree,
   createCalendarEvent,
-  ensureCourseSchedule,
   isValidIsoDate,
   isValidTime,
-  parseExplicitDate,
-  projectWeekDates,
 } from './courses.js';
 import { parseJsonFromLlm, runChatCompletion } from './llm.js';
 import { activeWeaknesses, cleanConceptTag } from './quizHistory.js';
@@ -14,12 +12,14 @@ import {
   CalendarEventCategory,
   CalendarEventRecord,
   CoursePlanRecord,
+  folderSubtree,
   inferWorkspaceType,
   isCliProvider,
   persistStoreNow,
   store,
 } from './store.js';
 import { otherCourseFolders, StudyHttpError } from './study.js';
+import { isAnnouncement, resolveCourseTimeline, undescribedExamWeeks } from './timeline.js';
 
 const uuidHex = (): string => crypto.randomUUID().replace(/-/g, '');
 const isEn = (): boolean => store.settings.language === 'en';
@@ -37,6 +37,8 @@ export interface SmartSchedulePlanInput {
   horizon_days?: unknown;
   daily_limit?: unknown;
   preferred_time?: unknown;
+  skip_weekdays?: unknown;
+  replace_existing_smart?: unknown;
   goals?: SmartScheduleGoals;
   use_ai?: unknown;
 }
@@ -52,6 +54,14 @@ export interface SmartScheduleTask {
   reason: string;
   notes: string;
   priority: number;
+  task_key: string;
+}
+
+export interface SmartScheduleWarning {
+  code: 'missing_start_date' | 'undated_milestones';
+  course_id: string;
+  course_title: string;
+  items: string[];
 }
 
 export interface SmartSchedulePlanResult {
@@ -62,6 +72,9 @@ export interface SmartSchedulePlanResult {
   start_date: string;
   end_date: string;
   tasks: SmartScheduleTask[];
+  // Suggestions that found no free day before their deadline, and gaps in the plan that hide work from the scheduler.
+  unscheduled: Array<{ title: string; course_title: string; reason: string }>;
+  warnings: SmartScheduleWarning[];
 }
 
 function pad2(n: number): string {
@@ -94,44 +107,6 @@ function staggerTime(baseTime: string, slotIndex: number): string {
   return `${pad2(nextHour)}:${pad2(mm)}`;
 }
 
-function courseFolderIds(course: CoursePlanRecord): Set<string> {
-  const ids = new Set<string>();
-  if (!course.root_folder_id) return ids;
-  ids.add(course.root_folder_id);
-  let changed = true;
-  while (changed) {
-    changed = false;
-    for (const f of store.folders.values()) {
-      if (f.parent_id && ids.has(f.parent_id) && !ids.has(f.id)) {
-        ids.add(f.id);
-        changed = true;
-      }
-    }
-  }
-  return ids;
-}
-
-function countSubtreeDocs(folderId: string): number {
-  const ids = new Set<string>([folderId]);
-  let changed = true;
-  while (changed) {
-    changed = false;
-    for (const f of store.folders.values()) {
-      if (f.parent_id && ids.has(f.parent_id) && !ids.has(f.id)) {
-        ids.add(f.id);
-        changed = true;
-      }
-    }
-  }
-  let count = 0;
-  for (const doc of store.documents.values()) {
-    if (!doc.active || doc.kind === 'personal') continue;
-    const fId = store.documentInfo.get(doc.id)?.folder_id;
-    if (fId && ids.has(fId)) count++;
-  }
-  return count;
-}
-
 interface CandidateTask {
   title: string;
   category: CalendarEventCategory;
@@ -142,6 +117,8 @@ interface CandidateTask {
   priority: number;
   idealStart: string;
   idealEnd: string;
+  // Last day on which the task is still useful; null when it has no deadline.
+  latest?: string | null;
 }
 
 export async function generateSmartSchedulePlan(input: SmartSchedulePlanInput): Promise<SmartSchedulePlanResult> {
@@ -158,6 +135,16 @@ export async function generateSmartSchedulePlan(input: SmartSchedulePlanInput): 
     typeof input.preferred_time === 'string' && input.preferred_time.trim() && isValidTime(input.preferred_time.trim())
       ? input.preferred_time.trim()
       : '';
+
+  const skipWeekdays = new Set(
+    Array.isArray(input.skip_weekdays)
+      ? input.skip_weekdays.filter((d): d is number => Number.isInteger(d) && (d as number) >= 0 && (d as number) <= 6)
+      : []
+  );
+  if (skipWeekdays.size === 7) {
+    throw new StudyHttpError(422, en ? 'Keep at least one weekday for studying.' : '請至少保留一個可以安排的星期。');
+  }
+  const keepSmart = input.replace_existing_smart === false;
 
   const goals: Required<SmartScheduleGoals> = {
     deadlines: input.goals?.deadlines !== false,
@@ -181,11 +168,17 @@ export async function generateSmartSchedulePlan(input: SmartSchedulePlanInput): 
   const dayLoad = new Map<string, number>();
   const dayCourses = new Map<string, Set<string>>();
   const existingTitleKeys = new Set<string>();
+  const scopeIds = new Set(targetCourses.map((course) => course.id));
 
   for (const evt of store.calendarEvents.values()) {
-    if (evt.completed) continue;
-    if (evt.source === 'smart_schedule') continue;
+    // Untouched suggestions for these courses are replaced on apply, so they neither block nor occupy a day.
+    const replaceable = evt.source === 'smart_schedule' && !evt.completed && evt.updated_at === evt.created_at
+      && !keepSmart && Boolean(evt.course_id && scopeIds.has(evt.course_id));
+    if (replaceable) continue;
+    // Completed work stays known, so a finished task is not suggested again.
     existingTitleKeys.add(`${evt.course_id || 'none'}::${evt.title.toLowerCase()}`);
+    if (evt.task_key) existingTitleKeys.add(evt.task_key);
+    if (evt.completed) continue;
     if (evt.date >= startDate && evt.date <= endDate) {
       dayLoad.set(evt.date, (dayLoad.get(evt.date) || 0) + 1);
       if (evt.course_id) {
@@ -208,30 +201,52 @@ export async function generateSmartSchedulePlan(input: SmartSchedulePlanInput): 
 
   const anchorGlobal = store.calendarSettings.semester_start_date;
   const maxDeadlineLookahead = addUtcDays(endDate, 14) || endDate;
+  const warnings: SmartScheduleWarning[] = [];
+  // Exam days of every course, including those outside the scope: study tasks avoid them when they can.
+  const examDays = new Set<string>();
+  for (const plan of store.coursePlans.values()) {
+    const timeline = resolveCourseTimeline(plan, anchorGlobal);
+    for (const milestone of timeline.milestones) {
+      if (milestone.kind === 'exam' && milestone.resolved_date) examDays.add(milestone.resolved_date);
+    }
+    for (const exam of undescribedExamWeeks(plan, timeline)) {
+      if (exam.kind === 'exam') examDays.add(exam.date);
+    }
+  }
+  for (const evt of store.calendarEvents.values()) {
+    if (evt.category === 'exam' && !evt.completed) examDays.add(evt.date);
+  }
 
   for (const plan of targetCourses) {
     const wsType = inferWorkspaceType(plan);
-    const schedule = ensureCourseSchedule(plan);
-    const anchor = schedule.start_date_override || anchorGlobal;
-    const anchorYear = anchor && isValidIsoDate(anchor) ? Number(anchor.slice(0, 4)) : Number(startDate.slice(0, 4));
-    const anchorMonth = Number((anchor && isValidIsoDate(anchor) ? anchor : startDate).slice(5, 7));
-    const weekdays = schedule.weekdays.length ? schedule.weekdays : [1];
+    const timeline = resolveCourseTimeline(plan, anchorGlobal);
+    const { anchor } = timeline;
+    if (wsType === 'course' && plan.weeks.length && !anchor && (goals.deadlines || goals.material_gaps)) {
+      warnings.push({ code: 'missing_start_date', course_id: plan.id, course_title: plan.course_title, items: [] });
+    }
+    const undated = timeline.milestones.filter((milestone) => !milestone.resolved_date).map((milestone) => milestone.title);
+    if (goals.deadlines && undated.length) {
+      warnings.push({ code: 'undated_milestones', course_id: plan.id, course_title: plan.course_title, items: undated });
+    }
 
     // 1. Deadlines & Exam Backward Planning
     if (goals.deadlines) {
       const deadlines: Array<{ title: string; date: string; notes: string; isExam: boolean }> = [];
-      for (const ex of plan.exams || []) {
-        const d =
-          parseExplicitDate(ex.date, anchorYear, anchorMonth) ||
-          parseExplicitDate(ex.title, anchorYear, anchorMonth) ||
-          (ex.week && anchor ? projectWeekDates(anchor, ex.week, weekdays)[0] : null);
-        if (d && d >= startDate && d <= maxDeadlineLookahead) {
+      const inReach = (d: string) => d >= startDate && d <= maxDeadlineLookahead;
+      for (const milestone of timeline.milestones) {
+        if (isAnnouncement(milestone.title)) continue;
+        if (milestone.resolved_date && inReach(milestone.resolved_date)) {
           deadlines.push({
-            title: ex.title,
-            date: d,
-            notes: ex.notes || '',
-            isExam: /exam|midterm|final|quiz|期中|期末|考試|小考/i.test(ex.title),
+            title: milestone.title,
+            date: milestone.resolved_date,
+            notes: milestone.notes,
+            isExam: milestone.kind === 'exam',
           });
+        }
+      }
+      for (const exam of undescribedExamWeeks(plan, timeline)) {
+        if (inReach(exam.date) && !isAnnouncement(exam.title)) {
+          deadlines.push({ title: exam.title, date: exam.date, notes: '', isExam: exam.kind === 'exam' });
         }
       }
       for (const evt of store.calendarEvents.values()) {
@@ -255,7 +270,9 @@ export async function generateSmartSchedulePlan(input: SmartSchedulePlanInput): 
       for (const dl of deadlines) {
         const daysUntil = diffDaysIso(startDate, dl.date);
         const urgencyBoost = Math.max(0, 30 - daysUntil);
-        if (daysUntil >= 5) {
+        // A phase that only starts after this window is left for a later run instead of being pulled weeks early.
+        const inWindow = (daysBefore: number) => (addUtcDays(dl.date, -daysBefore) || startDate) <= endDate;
+        if (daysUntil >= 5 && inWindow(6)) {
           pushCandidate({
             title: en ? `Scope & plan: ${dl.title}` : `盤點範圍與拆解重點：${dl.title}`,
             category: 'todo',
@@ -266,9 +283,10 @@ export async function generateSmartSchedulePlan(input: SmartSchedulePlanInput): 
             priority: 85 + urgencyBoost,
             idealStart: clampIso(addUtcDays(dl.date, -6) || startDate, startDate, endDate),
             idealEnd: clampIso(addUtcDays(dl.date, -4) || startDate, startDate, endDate),
+            latest: addUtcDays(dl.date, -2),
           });
         }
-        if (daysUntil >= 2) {
+        if (daysUntil >= 2 && inWindow(3)) {
           pushCandidate({
             title: dl.isExam
               ? (en ? `Practice & weak-spot drill: ${dl.title}` : `重點練習與自我檢核：${dl.title}`)
@@ -281,9 +299,10 @@ export async function generateSmartSchedulePlan(input: SmartSchedulePlanInput): 
             priority: 92 + urgencyBoost,
             idealStart: clampIso(addUtcDays(dl.date, -3) || startDate, startDate, endDate),
             idealEnd: clampIso(addUtcDays(dl.date, -2) || startDate, startDate, endDate),
+            latest: addUtcDays(dl.date, -1),
           });
         }
-        pushCandidate({
+        if (inWindow(1)) pushCandidate({
           title: dl.isExam
             ? (en ? `Final review checklist: ${dl.title}` : `考前總複習檢核：${dl.title}`)
             : (en ? `Final check & submit: ${dl.title}` : `最終格式檢查與繳交確認：${dl.title}`),
@@ -294,13 +313,15 @@ export async function generateSmartSchedulePlan(input: SmartSchedulePlanInput): 
           notes: dl.notes || (en ? `Ensure everything is ready for ${dl.date}.` : `確認最後細節與檔案格式，準備迎接 ${dl.date}。`),
           priority: 100 + urgencyBoost,
           idealStart: clampIso(addUtcDays(dl.date, -1) || startDate, startDate, endDate),
-          idealEnd: clampIso(dl.date, startDate, endDate),
+          // Review the day before an exam; a deliverable may still be checked on the due date.
+          idealEnd: clampIso(dl.isExam && daysUntil > 0 ? addUtcDays(dl.date, -1) || dl.date : dl.date, startDate, endDate),
+          latest: dl.isExam && daysUntil > 0 ? addUtcDays(dl.date, -1) : dl.date,
         });
       }
     }
 
     // 2. Course Lecture Material Gaps
-    if (goals.material_gaps && wsType === 'course') {
+    if (goals.material_gaps && wsType === 'course' && anchor) {
       const folderDocCounts = new Map<string, number>();
       for (const doc of store.documents.values()) {
         if (!doc.active || doc.kind === 'personal') continue;
@@ -315,41 +336,48 @@ export async function generateSmartSchedulePlan(input: SmartSchedulePlanInput): 
         return cnt === 0;
       });
 
-      const candidatesWithDates = gappedWeeks
-        .map((w) => {
-          const dates = anchor ? projectWeekDates(anchor, w.week_number, weekdays) : [];
-          const classDate = dates[0] || null;
-          return { week: w, classDate };
+      const dated = gappedWeeks
+        .flatMap((week) => {
+          const dates = timeline.week_dates.get(week.week_number) || [];
+          return dates.length ? [{ week, classDate: dates[0], lastClass: dates[dates.length - 1] }] : [];
         })
-        .sort((a, b) => {
-          if (a.classDate && b.classDate) return a.classDate.localeCompare(b.classDate);
-          if (a.classDate) return -1;
-          if (b.classDate) return 1;
-          return a.week.week_number - b.week.week_number;
+        .sort((a, b) => a.classDate.localeCompare(b.classDate));
+
+      // Weeks already taught need their slides collected once, not a preview each.
+      const taught = dated.filter((x) => x.lastClass < startDate);
+      if (taught.length) {
+        const labels = taught.map((x) => x.week.label);
+        const listed = labels.length > 4 ? `${labels.slice(0, 4).join(en ? ', ' : '、')}…` : labels.join(en ? ', ' : '、');
+        pushCandidate({
+          title: en ? `Collect missing slides: ${plan.course_title}` : `補齊已上課週次的講義：${plan.course_title}`,
+          category: 'todo',
+          course_id: plan.id,
+          course_title: plan.course_title,
+          reason: en ? `${taught.length} past week(s) have no slides` : `${taught.length} 個已上課週次還沒有講義`,
+          notes: en ? `Missing: ${listed}` : `缺少：${listed}`,
+          priority: 45,
+          idealStart: startDate,
+          idealEnd: endDate,
         });
+      }
 
-      const nearWindow = candidatesWithDates.filter(
-        (x) => !x.classDate || (x.classDate >= (addUtcDays(startDate, -7) || startDate) && x.classDate <= maxDeadlineLookahead)
-      );
-      const picked = (nearWindow.length ? nearWindow : candidatesWithDates).slice(0, 3);
-
-      picked.forEach(({ week, classDate }, idx) => {
-        const idealTarget = classDate
-          ? clampIso(addUtcDays(classDate, -1) || startDate, startDate, endDate)
-          : clampIso(addUtcDays(startDate, idx * 2) || startDate, startDate, endDate);
+      const upcoming = dated.filter((x) => x.classDate >= startDate && x.classDate <= (addUtcDays(endDate, 1) || endDate));
+      upcoming.slice(0, 3).forEach(({ week, classDate }, idx) => {
+        const idealTarget = clampIso(classDate > startDate ? addUtcDays(classDate, -1) || startDate : classDate, startDate, endDate);
         pushCandidate({
           title: en ? `Preview ${week.label}: ${week.title}` : `課前預習 ${week.label}：${week.title}`,
           category: 'todo',
           course_id: plan.id,
           course_title: plan.course_title,
-          reason: en ? 'Missing lecture slides — syllabus preview' : '尚缺講義 · 依課綱安排預習與上傳講義',
+          reason: en ? `Class on ${classDate} · slides missing` : `${classDate} 上課 · 尚缺講義`,
           notes:
             week.topics?.length
               ? (en ? `Topics: ${week.topics.slice(0, 3).join(', ')}` : `涵蓋主題：${week.topics.slice(0, 3).join('、')}`)
               : (en ? 'Preview syllabus concepts and upload slides when released.' : '先請 BIIBO 預習核心觀念，待講義發布後匯入。'),
           priority: 68 - idx * 3,
-          idealStart: startDate,
+          idealStart: clampIso(addUtcDays(classDate, -3) || startDate, startDate, endDate),
           idealEnd: idealTarget,
+          latest: classDate,
         });
       });
     }
@@ -364,7 +392,7 @@ export async function generateSmartSchedulePlan(input: SmartSchedulePlanInput): 
         : [];
 
       stages.slice(0, 4).forEach((stage, idx) => {
-        const docCount = countSubtreeDocs(stage.id);
+        const docCount = countDocsInFolderSubtree(stage.id);
         const isOfficial = Boolean(stage.official);
         const title = isOfficial
           ? (en ? `Review official spec: ${stage.name}` : `研讀官方規範：${stage.name}`)
@@ -404,7 +432,7 @@ export async function generateSmartSchedulePlan(input: SmartSchedulePlanInput): 
 
     // 4. Quiz Weakness Reinforcement
     if (goals.quiz_weaknesses) {
-      const folderSet = courseFolderIds(plan);
+      const folderSet = folderSubtree(plan.root_folder_id ? [plan.root_folder_id] : []);
       const docIds = [...store.documents.values()]
         .filter((d) => {
           if (!d.active) return false;
@@ -449,23 +477,26 @@ export async function generateSmartSchedulePlan(input: SmartSchedulePlanInput): 
   const allDays: string[] = [];
   for (let i = 0; i < horizonDays; i++) {
     const d = addUtcDays(startDate, i);
-    if (d) allDays.push(d);
+    if (d && !skipWeekdays.has(new Date(`${d}T00:00:00Z`).getUTCDay())) allDays.push(d);
   }
 
   const pickBestDate = (c: CandidateTask): string | null => {
-    const windowDays = allDays.filter((d) => d >= c.idealStart && d <= c.idealEnd);
-    const searchOrder = [...windowDays, ...allDays.filter((d) => !windowDays.includes(d))];
+    // Never place work after the date it prepares for.
+    const searchOrder = allDays.filter((d) => !c.latest || d <= c.latest);
 
-    // Prefer days under dailyLimit, not yet hosting the same course, with lowest current load
+    // Prefer days under dailyLimit inside (or closest to) the ideal window, not yet hosting the same course,
+    // with the lowest current load, and not on an exam day.
     let bestDay: string | null = null;
     let bestScore = Infinity;
     for (let i = 0; i < searchOrder.length; i++) {
       const d = searchOrder[i];
       const load = dayLoad.get(d) || 0;
       if (load >= dailyLimit) continue;
-      const inIdeal = d >= c.idealStart && d <= c.idealEnd ? 0 : 100;
+      const distance = d < c.idealStart ? diffDaysIso(d, c.idealStart) : d > c.idealEnd ? diffDaysIso(c.idealEnd, d) : 0;
+      const outsideIdeal = distance ? 100 + distance * 5 : 0;
+      const examDayPenalty = examDays.has(d) ? 40 : 0;
       const sameCoursePenalty = c.course_id && dayCourses.get(d)?.has(c.course_id) ? 10 : 0;
-      const score = inIdeal + load * 20 + sameCoursePenalty + i * 0.1;
+      const score = outsideIdeal + load * 20 + sameCoursePenalty + examDayPenalty + i * 0.1;
       if (score < bestScore) {
         bestScore = score;
         bestDay = d;
@@ -474,10 +505,13 @@ export async function generateSmartSchedulePlan(input: SmartSchedulePlanInput): 
     return bestDay;
   };
 
+  const unscheduled: SmartSchedulePlanResult['unscheduled'] = [];
   for (const c of candidates) {
-    if (tasks.length >= horizonDays * dailyLimit) break;
     const assignedDate = pickBestDate(c);
-    if (!assignedDate) break;
+    if (!assignedDate) {
+      unscheduled.push({ title: c.title.slice(0, 120), course_title: c.course_title, reason: c.reason });
+      continue;
+    }
     const existingOnDay = dayLoad.get(assignedDate) || 0;
     dayLoad.set(assignedDate, existingOnDay + 1);
     if (c.course_id) {
@@ -497,6 +531,7 @@ export async function generateSmartSchedulePlan(input: SmartSchedulePlanInput): 
       reason: c.reason,
       notes: c.notes.slice(0, 400),
       priority: c.priority,
+      task_key: `${c.course_id || 'none'}::${c.title.toLowerCase()}`.slice(0, 240),
     });
   }
 
@@ -596,6 +631,8 @@ export async function generateSmartSchedulePlan(input: SmartSchedulePlanInput): 
     start_date: startDate,
     end_date: endDate,
     tasks,
+    unscheduled,
+    warnings,
   };
 }
 
@@ -643,6 +680,7 @@ export function applySmartScheduleTasks(input: {
       category: obj.category || 'todo',
       course_id: typeof obj.course_id === 'string' ? obj.course_id : null,
       notes: typeof obj.notes === 'string' ? obj.notes : '',
+      task_key: typeof obj.task_key === 'string' ? obj.task_key : '',
     };
   });
 
@@ -684,17 +722,23 @@ export function applySmartScheduleTasks(input: {
 export function clearSmartScheduleEvents(filter?: {
   course_id?: unknown;
   batch_id?: unknown;
-}): { deleted_count: number } {
+}): { deleted_count: number; kept_count: number } {
   const courseId = typeof filter?.course_id === 'string' && filter.course_id.trim() ? filter.course_id.trim() : null;
   const batchId = typeof filter?.batch_id === 'string' && filter.batch_id.trim() ? filter.batch_id.trim() : null;
   let deletedCount = 0;
+  let keptCount = 0;
   for (const [id, evt] of store.calendarEvents.entries()) {
     if (evt.source !== 'smart_schedule') continue;
     if (courseId && evt.course_id !== courseId) continue;
     if (batchId && evt.batch_id !== batchId) continue;
+    // Completed or edited suggestions belong to the user now, as in applySmartScheduleTasks.
+    if (evt.completed || evt.updated_at !== evt.created_at) {
+      keptCount++;
+      continue;
+    }
     store.calendarEvents.delete(id);
     deletedCount++;
   }
   if (deletedCount > 0) persistStoreNow();
-  return { deleted_count: deletedCount };
+  return { deleted_count: deletedCount, kept_count: keptCount };
 }

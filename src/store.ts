@@ -222,6 +222,22 @@ export function inferWorkspaceType(plan: Partial<CoursePlanRecord> & { kind?: un
   return 'course';
 }
 
+/** The given folders plus every folder nested below them. */
+export function folderSubtree(rootIds: Iterable<string>): Set<string> {
+  const ids = new Set(rootIds);
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const folder of store.folders.values()) {
+      if (folder.parent_id && ids.has(folder.parent_id) && !ids.has(folder.id)) {
+        ids.add(folder.id);
+        changed = true;
+      }
+    }
+  }
+  return ids;
+}
+
 export function isFolderOfficial(folderId: string | null | undefined): boolean {
   let cur = folderId || null;
   const visited = new Set<string>();
@@ -262,6 +278,8 @@ export interface CalendarEventRecord {
   completed: boolean;
   source?: CalendarEventSource;
   batch_id?: string | null;
+  // Stable identity of a smart-schedule suggestion, unchanged when the AI or the user rewords the title.
+  task_key?: string;
   created_at: string;
   updated_at: string;
 }
@@ -304,6 +322,11 @@ const DATA_DIR = path.join(process.cwd(), 'data');
 const BLOBS_DIR = path.join(DATA_DIR, 'blobs');
 const STORE_FILE = path.join(DATA_DIR, 'biibo-store.json');
 const SAFE_ID_RE = /^[a-zA-Z0-9_-]{1,80}$/;
+
+/** Locations of the persisted store, for backups taken before destructive operations. */
+export function storeFiles(): { dataDir: string; blobsDir: string; storeFile: string } {
+  return { dataDir: DATA_DIR, blobsDir: BLOBS_DIR, storeFile: STORE_FILE };
+}
 
 interface PersistedDocument {
   id: string;
@@ -842,6 +865,7 @@ export function loadStore(): boolean {
           completed: Boolean(evt.completed),
           ...(source !== 'manual' ? { source } : {}),
           ...(typeof evt.batch_id === 'string' && evt.batch_id ? { batch_id: evt.batch_id } : {}),
+          ...(typeof evt.task_key === 'string' && evt.task_key ? { task_key: evt.task_key.slice(0, 240) } : {}),
           created_at: typeof evt.created_at === 'string' ? evt.created_at : new Date().toISOString(),
           updated_at: typeof evt.updated_at === 'string' ? evt.updated_at : new Date().toISOString(),
         });

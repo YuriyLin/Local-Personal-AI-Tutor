@@ -65,3 +65,11 @@ test('folder recommendation uses the selected course and leaves ambiguous matche
     for (const plan of plans) for (const week of plan.weeks) store.folders.delete(week.folder_id!);
   }
 });
+
+test('unnumbered rows inside a dated timetable stay with their week, and unclear numbering is not used', () => {
+  const twice = outlineSyllabus('| Week | Date | Topic |\n| --- | --- | --- |\n| 1 | 9/8 | Intro |\n|  | 9/10 | Lab |\n| 2 | 9/15 | Trees |\n|  | 9/17 | Lab 2 |');
+  assert.deepEqual(twice.weeks.map(week => week.number), [1, 2]);
+  assert.deepEqual(twice.table?.map(row => [row.week, row.date, row.items]), [[1, '9/8', ['Intro', 'Lab']], [2, '9/15', ['Trees', 'Lab 2']]]);
+  assert.equal(outlineSyllabus('| Week | Date | Topic |\n| --- | --- | --- |\n| 1-2 | 9/8 | Intro |\n| 3 | 9/22 | Trees |\n| 4 | 9/29 | SVM |').table, null);
+  assert.equal(outlineSyllabus('Week 1: Theatre\nWeek 2: Media').table, null);
+});

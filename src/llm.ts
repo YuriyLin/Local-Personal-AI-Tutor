@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { GoogleGenAI } from '@google/genai';
 import { DEFAULT_OLLAMA_MODEL, ollamaUrl } from './config.js';
-import { modelCapabilities } from './runtime.js';
+import { estimatePromptTokens, modelCapabilities, ollamaContextFor } from './runtime.js';
 import { CLI_REASONING_LEVELS, CliOptions, CliProvider, EngineGroup, ModelProvider, isCliProvider, store } from './store.js';
 
 export const OLLAMA_URL = ollamaUrl();
@@ -668,13 +668,24 @@ async function runOllamaChat(
   model: string,
   opts: ChatCompletionOptions
 ): Promise<ChatCompletionResult> {
+  const requestedCtx = opts.contextTokens ?? 8192;
+  const numPredict = opts.maxTokens ?? 1600;
+  let numCtx = ollamaContextFor(requestedCtx, numPredict, opts.messages, null);
+  if (numCtx > requestedCtx) {
+    // Look up the model limit only when the prompt would overflow, then size the window to fit it.
+    const limit = (await modelCapabilities('ollama', model)).context_limit;
+    numCtx = ollamaContextFor(requestedCtx, numPredict, opts.messages, limit);
+    if (numCtx < estimatePromptTokens(opts.messages) + numPredict) {
+      console.warn(`[ollama] Prompt may exceed num_ctx ${numCtx}; the start of the prompt can be truncated.`);
+    }
+  }
   const payload: Record<string, unknown> = {
     model,
     messages: opts.messages,
     stream: false,
     options: {
-      num_ctx: opts.contextTokens ?? 8192,
-      num_predict: opts.maxTokens ?? 1600,
+      num_ctx: numCtx,
+      num_predict: numPredict,
       temperature: opts.temperature ?? 0.25,
       ...(opts.repeatPenalty ? { repeat_penalty: opts.repeatPenalty } : {}),
     },

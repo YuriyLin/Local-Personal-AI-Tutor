@@ -4,13 +4,11 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { after, test } from 'node:test';
+import { test } from 'node:test';
+import { enterSandbox } from './helpers.js';
 
 const REPO_ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..');
-const originalCwd = process.cwd();
-const suiteRoot = process.env.BIIBO_SUITE_ROOT;
-const sandbox = fs.mkdtempSync(path.join(suiteRoot || os.tmpdir(), 'biibo-ws-sched-'));
-process.chdir(sandbox);
+enterSandbox('ws-sched');
 
 const {
   addCourseMilestone,
@@ -34,13 +32,6 @@ const {
 } = await import('../src/store.js');
 const { archiveCourseMaterials, recommendFolderForMaterial } = await import('../src/study.js');
 const { evidenceRows, retrieve } = await import('../src/tutor.js');
-
-after(() => {
-  process.chdir(originalCwd);
-  if (!suiteRoot) {
-    fs.rmSync(sandbox, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-  }
-});
 
 function clearAllStore() {
   store.documents.clear();
@@ -405,10 +396,17 @@ test('smart scheduler plans deterministically, refines with AI when available, a
   assert.equal(applied2.applied_count, 2);
   assert.ok(store.calendarEvents.has(manualEvt.id));
 
+  // A completed suggestion is the user's record and survives a clear.
+  const done = applied2.events[0];
+  done.completed = true;
+  done.updated_at = new Date(Date.parse(done.created_at) + 1000).toISOString();
+
   const cleared = clearSmartScheduleEvents();
-  assert.equal(cleared.deleted_count, 2);
+  assert.equal(cleared.deleted_count, 1);
+  assert.equal(cleared.kept_count, 1);
   assert.ok(store.calendarEvents.has(manualEvt.id));
-  assert.equal(store.calendarEvents.size, 1);
+  assert.ok(store.calendarEvents.has(done.id));
+  assert.equal(store.calendarEvents.size, 2);
 });
 
 async function getFreePort(): Promise<number> {
@@ -465,6 +463,23 @@ test('server API end-to-end: project workspace, folder official auto-inherit, sm
     assert.equal(created.plan.workspace_type, 'project');
     assert.equal(created.created_stages.length, 2);
 
+    // 1a. The API resolves milestone dates, so the browser never parses them, and reads pasted timetables.
+    const listed = (await (await fetch(`${baseUrl}/api/courses`)).json()) as {
+      courses: Array<{ exams: Array<{ resolved_date: string; kind: string }>; schedule_info: { anchor: string | null } }>;
+    };
+    assert.equal(listed.courses[0].exams[0].resolved_date, '2026-12-21');
+    assert.equal(listed.courses[0].exams[0].kind, 'deadline');
+    assert.equal(listed.courses[0].schedule_info.anchor, null);
+    const extract = (text: string) => fetch(`${baseUrl}/api/schedule/extract-milestones`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text }),
+    });
+    const extracted = (await (await extract('2026/11/20 初賽上傳截止\n沒有日期')).json()) as { milestones: Array<{ title: string; date: string }> };
+    assert.deepEqual(extracted.milestones.map(({ title, date }) => ({ title, date })), [{ title: '初賽上傳截止', date: '2026-11-20' }]);
+    assert.equal((await extract('  ')).status, 422);
+    assert.equal((await extract('x'.repeat(20_001))).status, 422);
+
     // 2. Upload a text file into the official folder WITHOUT passing official=true -> must auto-inherit official=true
     const form = new FormData();
     form.append('file', new File(['競賽評分標準為 F1 score 與 TIoU'], 'rules.md', { type: 'text/markdown' }));
@@ -482,6 +497,17 @@ test('server API end-to-end: project workspace, folder official auto-inherit, sm
     const rulesDoc = docs.find((d) => d.name === 'rules.md');
     assert.ok(rulesDoc);
     assert.equal(rulesDoc.official, true);
+
+    // 2a. Inheritance is read live: unmarking the folder unmarks the document, re-marking restores it.
+    const setFolderOfficial = (official: boolean) => fetch(`${baseUrl}/api/folders/${created.created_stages[0].id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ official }),
+    });
+    assert.equal((await setFolderOfficial(false)).status, 200);
+    const docsAfterUnmark = (await (await fetch(`${baseUrl}/api/documents`)).json()) as Array<{ id: string; official: boolean }>;
+    assert.equal(docsAfterUnmark.find((d) => d.id === rulesDoc.id)?.official, false);
+    assert.equal((await setFolderOfficial(true)).status, 200);
 
     // 2b. Document rename & official_override toggle (overrides parent official folder)
     const patchDocRes = await fetch(`${baseUrl}/api/documents/${rulesDoc.id}/info`, {

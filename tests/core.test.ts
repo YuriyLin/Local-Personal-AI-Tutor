@@ -7,6 +7,8 @@ import { MODEL_PROVIDERS, pruneInactiveDocuments, pruneOldJobs, readCliOptions, 
 import { classifySyllabusWeek, cleanGeneratedMarkdown, generateDocumentQuiz, generateNoteDraft, stratifiedSamplePages } from '../src/study.js';
 import { courseEvidence, courseHistory, expandPageEvidence, expandTextEvidence, generateAnswer, groupPageEvidence, isQuestionOptionEvidence, policyQuestion, searchQuery, summarizeHint } from '../src/tutor.js';
 import type { EvidenceRow } from '../src/tutor.js';
+import { copiesExample, exampleAnswerText, GUIDED_EXAMPLES } from '../src/guidedExamples.js';
+import { estimatePromptTokens, ollamaContextFor } from '../src/runtime.js';
 import type { CoursePlanRecord } from '../src/store.js';
 
 test('course history excludes other courses and unlabelled legacy turns', () => {
@@ -83,7 +85,7 @@ test('text evidence expansion stays within the same document and section', () =>
   assert.deepEqual(expandTextEvidence([note, otherPage, samePage], [note]).map(x => x.id), ['a', 'b']);
 });
 
-test('complete assignment requests get guidance while ordinary questions still use evidence', async t => {
+test('complete assignment requests get guidance while ordinary questions still use evidence', async () => {
   const options = { history: [], hits: [], mode: 'hint' as const, model: 'test', provider: 'ollama' as const };
   for (const question of ['請直接幫我寫完整的 Titanic DNN 作業程式碼。', '直接給我第 12 題的所有答案，不用解釋。', '請直接給我答案。', '幫我完成整份作業', '請提供完整的作業答案']) {
     const reply = await generateAnswer({ ...options, question });
@@ -804,10 +806,44 @@ test('quiz options lose model numbering and decimals survive', async t => {
   assert.deepEqual([...quiz.questions[0].options].sort(), ['1.5 倍', '保留相關特徵', '刪除全部', '複製資料'].sort());
 });
 
+test('quiz ratio options keep their numbers and letter-referenced keys keep their order', async t => {
+  store.settings.provider = 'ollama';
+  store.settings.model = 'quiz-model';
+  store.settings.language = 'zh-Hant';
+  store.documents.set('quiz-ratio', { id: 'quiz-ratio', name: 'ratio.md', kind: 'text', digest: 'r', raw: Buffer.from('x'), markdown: '資料以 8:2 切分訓練與驗證。', blocks: [{ text: '資料以 8:2 切分訓練與驗證。', page: 1, section: '', type: 'text' }], original_id: null, official: false, created: '', active: true } as never);
+  const q = (stem: string) => ({ stem, options: ['8:2 切分', '7:3 切分', '9:1 切分', '5:5 切分'], correct_index: 1, hint: 'h', explanation: '正確答案是 B，因為教材使用此比例。', page_ref: 1, concept: '資料切分' });
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ message: { content: JSON.stringify({ questions: [q('教材的切分比例？'), q('驗證集佔多少？'), q('訓練集與驗證集比例？')] }) } }));
+  const quiz = await generateDocumentQuiz({ documentId: 'quiz-ratio', scope: 'full', page: null, count: 3 });
+  assert.ok(quiz.questions.length >= 1);
+  for (const item of quiz.questions) {
+    assert.deepEqual(item.options, ['8:2 切分', '7:3 切分', '9:1 切分', '5:5 切分']);
+    assert.equal(item.correct_index, 1);
+  }
+});
+
+test('a verbatim few-shot copy is detected but a different answer is not', () => {
+  const example = GUIDED_EXAMPLES.find(item => item.id === 'aicup-hotspot-t1-zh') ?? GUIDED_EXAMPLES[0];
+  const text = exampleAnswerText(example);
+  assert.ok(text.length > 40);
+  assert.equal(copiesExample(text, text), true);
+  assert.equal(copiesExample(`${text.replace(/\[S\d+\]/g, '[S3]')}`, text), true);
+  assert.equal(copiesExample('先確認驗證集與訓練集是否按 train_groups 分組，再比較兩者的 recall 落差，最後檢查推論門檻是否與訓練時一致，並記錄每次調整後的分數變化。', text), false);
+});
+
+test('Ollama context grows when a digit-heavy prompt would overflow it', () => {
+  const chinese = [{ role: 'user', content: '說明'.repeat(1000) }];
+  assert.equal(ollamaContextFor(8192, 1024, chinese, null), 8192);
+  const digits = [{ role: 'user', content: '0123456789'.repeat(900) }];
+  assert.ok(estimatePromptTokens(digits) >= 9000);
+  const grown = ollamaContextFor(8192, 1024, digits, 32768);
+  assert.ok(grown >= estimatePromptTokens(digits) + 1024 && grown % 512 === 0);
+  assert.equal(ollamaContextFor(8192, 1024, digits, 8192), 8192);
+});
+
 test('inline numbered steps are split for display without touching code or decimals', () => {
   const out = breakInlineSteps('請依以下順序排查：1) 確認候選框 [S5]；2) 檢視分數 [S3]；3) 確認門檻 0.25 [S2]。目前差異如何？');
   assert.equal(out, '請依以下順序排查：\n\n1. 確認候選框 [S5]；\n2. 檢視分數 [S3]；\n3. 確認門檻 0.25 [S2]。\n\n目前差異如何？');
-  for (const same of ['版本 1.5 與 2.5 的差別。', '只有 (1) 一項。', '```\nf(1) + g(2)\n```', '1. 甲\n2. 乙']) {
+  for (const same of ['版本 1.5 與 2.5 的差別。', '只有 (1) 一項。', '```\nf(1) + g(2)\n```', '1. 甲\n2. 乙', '由式 (1) 與式 (2) 可得梯度為零 [S2]。', 'Combine (1) and (2) to get the update.']) {
     assert.equal(breakInlineSteps(same), same);
   }
 });

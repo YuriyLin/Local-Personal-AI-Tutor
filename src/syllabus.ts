@@ -13,8 +13,68 @@ function marker(line: string, bare = true) {
   return { number, text: prefix ? line.slice(prefix[0].length) : (explicit?.[2] || explicit?.[4] || numeric?.[2] || ''), explicit: Boolean(explicit) };
 }
 
+export const DATE_TOKEN = String.raw`(?:20\d{2}\s*[-/.年]\s*\d{1,2}\s*[-/.月]\s*\d{1,2}\s*日?|\d{1,2}\s*月\s*\d{1,2}\s*日?|\d{1,2}\/\d{1,2}|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d{1,2}(?:st|nd|rd|th)?(?:,?\s+20\d{2})?|\d{1,2}(?:st|nd|rd|th)?\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?(?:,?\s+20\d{2})?)`;
+
+const WEEK_HEADER = /^(?:weeks?|wk\.?|週次|周次|教學週次)$/i;
+const DATE_HEADER = /^(?:dates?|日期|上課日期)$/i;
+
+export interface SyllabusTableRow {
+  // Null for a dated row that belongs to no numbered week, such as "Jan. 5 | Announce the final score".
+  week: number | null;
+  date: string;
+  date_text: string;
+  items: string[];
+}
+
+/** Reads a timetable with a week column and a date column. Returns null when the numbering is not plain and increasing. */
+function datedTable(rows: string[][]): { rows: SyllabusTableRow[]; eventCells: Set<string[]> } | null {
+  const headers = rows[0].map(cell => cell.normalize('NFKC'));
+  const weekColumn = headers.findIndex(cell => WEEK_HEADER.test(cell));
+  const dateColumn = headers.findIndex(cell => DATE_HEADER.test(cell));
+  if (weekColumn < 0 || dateColumn < 0) return null;
+
+  const out: Array<SyllabusTableRow & { cells: string[][] }> = [];
+  let last = 0;
+  let sessionRows = false;
+  for (const row of rows.slice(1)) {
+    const cell = (row[weekColumn] || '').normalize('NFKC').trim();
+    const dateText = (row[dateColumn] || '').trim();
+    const items = row.filter((value, i) => i !== weekColumn && i !== dateColumn && value);
+    if (!cell || /^[-–—]$/.test(cell)) {
+      if (dateText && items.length) out.push({ week: null, date: '', date_text: dateText, items, cells: [row] });
+      else {
+        out.at(-1)?.items.push(...items);
+        out.at(-1)?.cells.push(row);
+      }
+      continue;
+    }
+    const parsed = marker(cell);
+    // "1-2" or "Final" cannot be mapped to one week.
+    if (!parsed || parsed.text || parsed.number < last) return null;
+    if (out.at(-1)?.week === null) sessionRows = true;
+    if (parsed.number === last) out.at(-1)?.items.push(...items);
+    else out.push({ week: parsed.number, date: '', date_text: dateText, items, cells: [row] });
+    last = parsed.number;
+  }
+  // Unnumbered rows between numbered ones are further sessions of the week above, not separate events.
+  const merged: typeof out = [];
+  for (const row of out) {
+    if (row.week === null && (sessionRows || !merged.length)) merged.at(-1)?.items.push(...row.items);
+    else merged.push(row);
+  }
+  if (merged.filter(row => row.week !== null).length < 2) return null;
+  for (const row of merged) {
+    // Work for a range such as "Dec. 29~Jan. 1" is due on its last day.
+    row.date = [...row.date_text.normalize('NFKC').matchAll(new RegExp(DATE_TOKEN, 'gi'))].at(-1)?.[0].trim() || '';
+  }
+  return {
+    rows: merged.map(({ cells: _cells, ...row }) => row),
+    eventCells: new Set(merged.filter(row => row.week === null).flatMap(row => row.cells)),
+  };
+}
+
 function tableLines(rows: string[][]): string[] {
-  const first = rows[0].findIndex(cell => /^(?:weeks?|wk\.?|週次|周次|教學週次)$/i.test(cell.normalize('NFKC')));
+  const first = rows[0].findIndex(cell => WEEK_HEADER.test(cell.normalize('NFKC')));
   if (first >= 0 && rows.slice(1).some(row => marker(row[first] || ''))) {
     return rows.slice(1).flatMap(row => [row[first], ...row.filter((_, i) => i !== first)].filter(Boolean));
   }
@@ -39,17 +99,24 @@ function tableLines(rows: string[][]): string[] {
 export function outlineSyllabus(input: string) {
   const lines: string[] = [];
   let rows: string[][] = [];
+  const table: SyllabusTableRow[] = [];
+  const flush = () => {
+    const dated = rows.length ? datedTable(rows) : null;
+    if (dated) table.push(...dated.rows);
+    // Rows after the last week are listed separately, so they do not become topics of that week.
+    if (rows.length) lines.push(...tableLines(rows.filter(row => !dated?.eventCells.has(row))));
+    rows = [];
+  };
   for (const line of input.split(/\r?\n/).map(value => value.trim()).filter(Boolean)) {
     if (line.startsWith('|') && line.endsWith('|')) {
       const cells = line.slice(1, -1).split(/(?<!\\)\|/).map(cell => cell.trim().replace(/\\\|/g, '|'));
       if (!cells.every(cell => /^:?-+:?$/.test(cell))) rows.push(cells);
     } else {
-      if (rows.length) lines.push(...tableLines(rows));
-      rows = [];
+      flush();
       lines.push(line);
     }
   }
-  if (rows.length) lines.push(...tableLines(rows));
+  flush();
 
   const explicit = lines.some(line => marker(line, false));
   const bareNumbers = lines.map(line => marker(line)).filter(m => m && !m.explicit);
@@ -68,9 +135,14 @@ export function outlineSyllabus(input: string) {
   const gaps = weeks.flatMap((week, i) => i && week.number > weeks[i - 1].number + 1
     ? Array.from({ length: week.number - weeks[i - 1].number - 1 }, (_, j) => weeks[i - 1].number + 1 + j) : []);
   const ready = Boolean(weeks.length && ordered && !duplicate && weeks.every(week => week.items.length));
+  const events = table.filter(row => row.week === null);
   const text = weeks.length ? [...preface, ...weeks.flatMap(week => [`Week ${week.number}: ${week.items[0] || ''}`,
-    ...week.items.slice(1).map(item => `- ${item}`)])].join('\n') : input.trim();
-  return { weeks, preface, text, ready, inferred, gaps };
+    ...week.items.slice(1).map(item => `- ${item}`)]),
+    ...(events.length ? ['Dates outside the numbered weeks:', ...events.map(row => `- ${row.date_text}: ${row.items.join(', ')}`)] : [])].join('\n') : input.trim();
+  // Two timetables that number their weeks independently cannot be read as one.
+  const numbered = table.flatMap(row => row.week ?? []);
+  const usable = ready && numbered.length === weeks.length && new Set(numbered).size === numbered.length;
+  return { weeks, preface, text, ready, inferred, gaps, table: usable ? table : null };
 }
 
 export function syllabusEventType(line: string): 'holiday' | 'exam' | 'activity' | null {

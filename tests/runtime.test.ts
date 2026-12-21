@@ -100,32 +100,24 @@ test('Anthropic output limit is reported as truncation', async t => {
   assert.equal(result.done_reason, 'length');
 });
 
-test('Ollama context detection uses architecture metadata and unknown providers remain unknown', async t => {
-  t.mock.method(globalThis, 'fetch', async () => Response.json({ model_info: { 'general.architecture': 'test', 'test.context_length': 8192, 'vision.context_length': 99 } }));
-  assert.deepEqual(await modelCapabilities('ollama', 'example'), { context_limit: 8192, can_chat: null, can_disable_thinking: null });
-  assert.deepEqual(await modelCapabilities('openai', 'example'), { context_limit: null, can_chat: null, can_disable_thinking: null });
-});
-
-test('small detected model limits are never treated as unknown', async t => {
-  t.mock.method(globalThis, 'fetch', async () => Response.json({ model_info: { 'general.architecture': 'test', 'test.context_length': 512 } }));
-  const result = await modelCapabilities('ollama', 'example');
-  assert.equal(result.context_limit, 512);
-  assert.equal(resolveRuntime(DEFAULT_RUNTIME, result.context_limit).context, 512);
-});
-
-test('Ollama generation support comes from advertised capabilities', async t => {
-  t.mock.method(globalThis, 'fetch', async () => Response.json({ model_info: { 'general.architecture': 'bert', 'bert.context_length': 8192 }, capabilities: ['embedding'] }));
-  assert.deepEqual(await modelCapabilities('ollama', 'embedding-model'), { context_limit: 8192, can_chat: false, can_disable_thinking: null });
-});
-
-test('unrecognized model capabilities do not imply lack of generation support', async t => {
-  t.mock.method(globalThis, 'fetch', async () => Response.json({ capabilities: ['custom-feature'] }));
-  assert.deepEqual(await modelCapabilities('ollama', 'example'), { context_limit: null, can_chat: null, can_disable_thinking: null });
-});
-
-test('a model advertising both embeddings and completion remains usable for chat', async t => {
-  t.mock.method(globalThis, 'fetch', async () => Response.json({ capabilities: ['embedding', 'completion'] }));
-  assert.equal((await modelCapabilities('ollama', 'example')).can_chat, true);
+test('model capabilities come from Ollama metadata, and anything not advertised stays unknown', async t => {
+  const unknown = { context_limit: null, can_chat: null, can_disable_thinking: null };
+  const info = (context_length: number) => ({ 'general.architecture': 'test', 'test.context_length': context_length });
+  const cases = [
+    { name: 'context length of the model architecture', show: { model_info: { ...info(8192), 'vision.context_length': 99 } }, expected: { ...unknown, context_limit: 8192 } },
+    { name: 'small context limit', show: { model_info: info(512) }, expected: { ...unknown, context_limit: 512 } },
+    { name: 'embedding-only model', show: { model_info: info(8192), capabilities: ['embedding'] }, expected: { ...unknown, context_limit: 8192, can_chat: false } },
+    { name: 'embedding and completion', show: { capabilities: ['embedding', 'completion'] }, expected: { ...unknown, can_chat: true } },
+    { name: 'unrecognized capability', show: { capabilities: ['custom-feature'] }, expected: unknown },
+    { name: 'provider without metadata', provider: 'openai' as const, show: { model_info: info(8192) }, expected: unknown },
+  ];
+  let show: object = {};
+  t.mock.method(globalThis, 'fetch', async () => Response.json(show));
+  for (const item of cases) {
+    show = item.show;
+    assert.deepEqual(await modelCapabilities(item.provider ?? 'ollama', 'example'), item.expected, item.name);
+  }
+  assert.equal(resolveRuntime(DEFAULT_RUNTIME, 512).context, 512);
 });
 
 test('Qwen disables thinking only when metadata explicitly supports it', async t => {
@@ -208,13 +200,14 @@ test('automatic neighboring text must pass the relevance gate', () => {
   assert.deepEqual(expandTextEvidence([hit, age], [hit], 5, 'Age').map(row => row.id), ['a', 'age']);
 });
 
-test('a related excerpt without the requested API name cannot support a specific API answer', async t => {
-  const fetchMock = t.mock.method(globalThis, 'fetch', async () => { throw new Error('Unexpected model call'); });
+test('an API name absent from the excerpts leaves the support decision to the model', async t => {
+  // The model's own supported flag decides; a name missing from the excerpts no longer abstains by itself.
+  const fetchMock = t.mock.method(globalThis, 'fetch', async () => Response.json({ message: { content: JSON.stringify({ supported: false, answer: '', citations: [] }) } }));
   const hit = { id: 'a', document_id: 'd', page: 1, position: 0, text: 'Sigmoid produces a probability and BCE computes a loss.', blocks: [0], section: 'BCE', name: 'slides', source_name: 'slides', kind: 'pdf', original_id: null } as EvidenceRow;
   const reply = await generateAnswer({ question: 'Does BCEWithLogitsLoss need Sigmoid?', history: [], hits: [hit], mode: 'concept', model: 'test', provider: 'ollama' });
+  assert.equal(fetchMock.mock.callCount(), 1);
   assert.equal(reply.status, 'insufficient');
   assert.deepEqual(reply.citations, []);
-  assert.equal(fetchMock.mock.callCount(), 0);
 });
 
 test('debug mode can discuss student-defined identifiers absent from the notes', async t => {

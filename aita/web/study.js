@@ -305,31 +305,9 @@
     const today = `${nowDt.getFullYear()}-${pad(nowDt.getMonth() + 1)}-${pad(nowDt.getDate())}`;
     const items = [];
     for (const ex of plan?.exams || []) {
-      const raw = String(ex.date || ex.title || "").normalize("NFKC");
-      const m = raw.match(/\b(20\d{2})[-/.](\d{1,2})[-/.](\d{1,2})\b/);
-      const zh = !m ? raw.match(/(20\d{2})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日?/) : null;
-      let iso = "";
-      if (m) {
-        iso = `${m[1]}-${m[2].padStart(2, "0")}-${m[3].padStart(2, "0")}`;
-      } else if (zh) {
-        iso = `${zh[1]}-${zh[2].padStart(2, "0")}-${zh[3].padStart(2, "0")}`;
-      } else {
-        const md = String(ex.date || "").normalize("NFKC").match(/(\d{1,2})[./-](\d{1,2})/);
-        const zhShort = !md ? String(ex.date || "").normalize("NFKC").match(/(\d{1,2})\s*月\s*(\d{1,2})\s*日?/) : null;
-        if (md) {
-          const y = nowDt.getFullYear();
-          iso = `${y}-${md[1].padStart(2, "0")}-${md[2].padStart(2, "0")}`;
-        } else if (zhShort) {
-          const y = nowDt.getFullYear();
-          iso = `${y}-${zhShort[1].padStart(2, "0")}-${zhShort[2].padStart(2, "0")}`;
-        }
-      }
-      if (!iso) continue;
-      const t1 = Date.parse(`${today}T00:00:00Z`);
-      const t2 = Date.parse(`${iso}T00:00:00Z`);
-      if (Number.isNaN(t2)) continue;
-      const days = Math.round((t2 - t1) / 86_400_000);
-      if (days >= 0) items.push({ title: ex.title, date: iso, days });
+      if (!ex.resolved_date || ex.resolved_date < today) continue;
+      const days = Math.round((Date.parse(`${ex.resolved_date}T00:00:00Z`) - Date.parse(`${today}T00:00:00Z`)) / 86_400_000);
+      items.push({ title: ex.title, date: ex.resolved_date, days });
     }
     items.sort((a, b) => a.date.localeCompare(b.date));
     return items[0] || null;
@@ -366,29 +344,22 @@
         sep.setAttribute("role", "separator");
         const remove = button(tr(isProject ? "刪除專案" : "刪除課程"), async () => {
           closeKindAddMenu();
-          const confirmed = await window.biiboConfirm?.({
-            title: tr(isProject ? "移除專案規劃？" : "移除課程規劃？"),
-            message: isProject
-              ? (english()
-                  ? `This will remove the project workspace “${plan.course_title}”. Uploaded materials, notes, and folders will be kept.`
-                  : `將移除「${plan.course_title}」的專案規劃，已上傳的教材、筆記與資料夾皆會完整保留。`)
-              : (english()
-                  ? `This will remove the course plan for “${plan.course_title}”. Uploaded materials, notes, and folders will be kept.`
-                  : `將移除「${plan.course_title}」的規劃，已上傳的教材、筆記與資料夾皆會完整保留。`),
-            confirmLabel: tr("確定移除"),
-            cancelLabel: tr("取消"),
-            tone: "danger"
-          });
-          if (!confirmed) return;
           try {
-            const endpoint = `/api/courses/${encodeURIComponent(plan.id)}`;
-            await parseJson(await api(endpoint, { method: "DELETE" }), endpoint);
+            const result = await window.biiboDeleteCourse(plan, isProject);
+            if (!result) return;
             hideWeekPreviewBanner();
             selectedCourse = "";
-            await refreshDocuments();
+            if (result.mode === "content") {
+              await window.refreshLibraryAfterCourseDelete();
+            } else {
+              await refreshDocuments();
+              if (typeof window.refreshCoursesView === "function") await window.refreshCoursesView();
+            }
             await refreshCoursePlan();
-            if (typeof window.refreshCoursesView === "function") await window.refreshCoursesView();
-            showBiiboToast(tr(isProject ? "已移除專案規劃" : "已移除課程規劃"), plan.course_title);
+            const title = result.mode === "content"
+              ? tr(isProject ? "已刪除專案與內容" : "已刪除課程與內容")
+              : tr(isProject ? "已移除專案規劃" : "已移除課程規劃");
+            showBiiboToast(title, plan.course_title);
           } catch (error) {
             report(error);
           }
@@ -1146,6 +1117,175 @@
   window.showBiiboToast = showBiiboToast;
   $("biibo-toast-close")?.addEventListener("click", hideBiiboToast);
 
+  const isoDate = value => /^\d{4}-\d{2}-\d{2}$/.test(value || "");
+  const REVIEW_WEEKDAYS = [[1, "週一", "Mon"], [2, "週二", "Tue"], [3, "週三", "Wed"], [4, "週四", "Thu"], [5, "週五", "Fri"], [6, "週六", "Sat"], [0, "週日", "Sun"]];
+  let scheduleReview = null;
+
+  function openScheduleReview(result, isUpdate) {
+    const plan = result.plan;
+    const schedule = plan.schedule || {};
+    const info = plan.schedule_info || {};
+    const suggested = info.suggested_start;
+    const start = schedule.start_date_override || (info.anchor ? info.anchor : suggested?.date) || "";
+    scheduleReview = {
+      plan,
+      start,
+      weekdays: [...(schedule.weekdays?.length ? schedule.weekdays : [1])],
+      dates: new Map(),
+      titles: new Map(),
+      removed: new Set()
+    };
+    const dated = result.detected_schedule || {};
+    const basis = suggested?.basis?.[0];
+    $("syllabus-start-hint").textContent = schedule.start_date_override
+      ? (dated.start_date === schedule.start_date_override
+        ? (english() ? "Read from the syllabus." : "從課綱讀到的日期。")
+        : (english() ? "Set earlier for this course." : "沿用這門課先前的設定。"))
+      : info.anchor
+        ? (english() ? "Uses the semester start date for all courses." : "沿用全學期開學基準日。")
+        : basis
+          ? (english()
+            ? `Worked out from “${basis.title}” on ${basis.date} in Week ${basis.week}.`
+            : `依「${basis.title}」在 ${basis.date}（第 ${basis.week} 週）推算。`)
+          : (english()
+            ? `The syllabus gives no start date. Without one, ${plan.weeks.length} weeks stay off the calendar.`
+            : `課綱沒有寫開學日。沒填的話，${plan.weeks.length} 週都不會出現在月曆上。`);
+    $("syllabus-weekdays-hint").textContent = dated.weekdays?.length
+      ? (english() ? "Read from the syllabus." : "從課綱讀到的星期。")
+      : isUpdate
+        ? (english() ? "Not in this syllabus, so the earlier setting is kept." : "這份課綱沒有寫，沿用先前的設定。")
+        : (english() ? "Not found in the syllabus. Please check." : "課綱沒有寫，請確認。");
+    $("syllabus-start-date").value = start;
+    $("syllabus-schedule-status").textContent = "";
+
+    const notes = [];
+    const numbers = plan.weeks.map(w => w.week_number);
+    const gaps = [];
+    for (let n = 1; n < Math.max(0, ...numbers); n++) if (!numbers.includes(n)) gaps.push(n);
+    if (gaps.length) {
+      notes.push(english() ? `Weeks not found in the syllabus: ${gaps.join(", ")}` : `課綱裡沒有讀到第 ${gaps.join("、")} 週`);
+    }
+    const kept = result.kept_milestones || [];
+    if (kept.length) {
+      notes.push(english()
+        ? `Kept from before, not in the new syllabus: ${kept.join(", ")}`
+        : `新課綱沒有列出、但先保留下來的時程：${kept.join("、")}`);
+    }
+    for (const change of result.milestone_date_changes || []) {
+      notes.push(english()
+        ? `Date changed: ${change.title}, ${change.from} → ${change.to}`
+        : `日期有變更：${change.title}，${change.from} → ${change.to}`);
+    }
+    const notesEl = $("syllabus-schedule-notes");
+    notesEl.replaceChildren(...notes.map(text => element("li", text)));
+    notesEl.hidden = !notes.length;
+    renderReviewWeekdays();
+    renderReviewMilestones();
+  }
+
+  function renderReviewWeekdays() {
+    const wrap = $("syllabus-weekdays");
+    wrap.replaceChildren(...REVIEW_WEEKDAYS.map(([day, zh, en]) => {
+      const on = scheduleReview.weekdays.includes(day);
+      const btn = button(english() ? en : zh, () => {
+        const next = on ? scheduleReview.weekdays.filter(d => d !== day) : [...scheduleReview.weekdays, day];
+        if (!next.length) return;
+        scheduleReview.weekdays = next.sort((a, b) => a - b);
+        renderReviewWeekdays();
+        renderReviewMilestones();
+        wrap.querySelector(`[data-day="${day}"]`)?.focus();
+      }, `ce-weekday-btn${on ? " is-selected" : ""}`);
+      btn.dataset.day = String(day);
+      btn.setAttribute("aria-pressed", String(on));
+      return btn;
+    }));
+  }
+
+  function renderReviewMilestones() {
+    const { plan, start, weekdays, dates, titles, removed } = scheduleReview;
+    const list = $("syllabus-milestones");
+    $("syllabus-milestones-block").hidden = plan.exams.length === removed.size;
+    list.replaceChildren(...plan.exams.flatMap((exam, index) => {
+      if (removed.has(index)) return [];
+      const row = element("li", undefined, "syllabus-milestone");
+      const written = exam.resolved_from === "date" || exam.resolved_from === "title" ? exam.resolved_date : "";
+      const input = element("input");
+      input.type = "date";
+      input.value = dates.has(index) ? dates.get(index) : written;
+      input.setAttribute("aria-label", english() ? `Date of ${exam.title}` : `「${exam.title}」的日期`);
+      const hint = element("span", undefined, "ce-exam-hint");
+      const sync = () => {
+        const projected = !input.value && exam.linked_week && isoDate(start)
+          ? window.biiboProjectWeekDates?.(start, exam.linked_week, weekdays)[0] : "";
+        hint.hidden = Boolean(input.value);
+        hint.classList.toggle("is-missing", !input.value && !projected);
+        hint.textContent = projected
+          ? (english() ? `Week ${exam.linked_week}: ${projected}` : `依第 ${exam.linked_week} 週排在 ${projected}`)
+          : (english() ? "No date yet" : "還沒有日期");
+      };
+      input.addEventListener("change", () => { dates.set(index, input.value); sync(); });
+      sync();
+      // The model sometimes names an item wrongly, so the title can be corrected here as well.
+      const title = element("input", undefined, "syllabus-milestone-title");
+      title.type = "text";
+      title.maxLength = 80;
+      title.value = titles.get(index) ?? exam.title;
+      title.setAttribute("aria-label", english() ? "Milestone title" : "時程名稱");
+      title.addEventListener("input", () => titles.set(index, title.value));
+      const remove = button("×", () => {
+        removed.add(index);
+        renderReviewMilestones();
+        (list.querySelector("input") || $("syllabus-complete-primary")).focus();
+      }, "ce-row-remove");
+      remove.setAttribute("aria-label", english() ? `Remove ${exam.title}` : `移除「${exam.title}」`);
+      row.append(title, input, remove, hint);
+      return [row];
+    }));
+  }
+
+  // Saves only what differs from the plan. Resolves to false when nothing could be saved.
+  async function saveScheduleReview() {
+    const review = scheduleReview;
+    if (!review) return true;
+    const { plan, start, weekdays, dates, titles, removed } = review;
+    const schedule = plan.schedule || {};
+    const startChanged = start !== (schedule.start_date_override || plan.schedule_info?.anchor || "");
+    const daysChanged = JSON.stringify(weekdays) !== JSON.stringify(schedule.weekdays || []);
+    const exams = plan.exams.flatMap(({ title, date, week, notes }, index) => removed.has(index) ? [] : [{
+      title: (titles.get(index) ?? title).trim() || title, week, notes, date: dates.get(index) ?? date
+    }]);
+    const examsChanged = JSON.stringify(exams.map(e => [e.title, e.date])) !== JSON.stringify(plan.exams.map(e => [e.title, e.date]));
+    if (!startChanged && !daysChanged && !examsChanged) return true;
+    const status = $("syllabus-schedule-status");
+    const primary = $("syllabus-complete-primary");
+    primary.disabled = true;
+    status.textContent = english() ? "Saving…" : "儲存中…";
+    try {
+      const url = `/api/courses/${encodeURIComponent(plan.id)}`;
+      const payload = {
+        schedule: { ...schedule, weekdays, ...(startChanged ? { start_date_override: start || null } : {}) }
+      };
+      if (examsChanged) payload.exams = exams;
+      const saved = await parseJson(await api(url, { method: "PUT", ...json(payload) }), url);
+      review.plan = saved.plan;
+      for (const edits of [dates, titles, removed]) edits.clear();
+      status.textContent = "";
+      await refreshCoursePlan();
+      return true;
+    } catch (error) {
+      status.textContent = friendlyError(error);
+      return false;
+    } finally {
+      primary.disabled = false;
+    }
+  }
+
+  $("syllabus-start-date")?.addEventListener("change", event => {
+    if (!scheduleReview) return;
+    scheduleReview.start = event.currentTarget.value;
+    renderReviewMilestones();
+  });
+
   let syllabusCompletePrimaryAction = null;
   let syllabusCompleteSecondaryAction = null;
 
@@ -1189,53 +1329,23 @@
       }));
     }
 
-    const onCoursesPage = location.pathname === "/courses";
-    const onWorkspace = location.pathname === "/" || location.pathname === "";
-
-    if (onCoursesPage) {
-      primaryBtn.textContent = english() ? "View courses & calendar" : "查看課程與月曆";
-      syllabusCompletePrimaryAction = () => dialog.close();
-      if (info.overviewDocumentId) {
-        secondaryBtn.hidden = false;
-        secondaryBtn.textContent = english() ? "Open overview note" : "開啟課程總覽筆記";
-        syllabusCompleteSecondaryAction = () => {
-          dialog.close();
-          location.href = `/?document=${encodeURIComponent(info.overviewDocumentId)}`;
-        };
-      } else {
-        secondaryBtn.hidden = true;
-        syllabusCompleteSecondaryAction = null;
-      }
-    } else if (onWorkspace && info.overviewDocumentId) {
-      primaryBtn.textContent = english() ? "Open overview note" : "查看課程總覽筆記";
-      syllabusCompletePrimaryAction = () => {
-        dialog.close();
-        openDocument(info.overviewDocumentId).catch(report);
-      };
-      secondaryBtn.hidden = false;
-      secondaryBtn.textContent = english() ? "Go to Courses" : "前往課程管理";
-      syllabusCompleteSecondaryAction = () => {
-        dialog.close();
-        location.href = "/courses";
-      };
-    } else if (info.overviewDocumentId) {
-      primaryBtn.textContent = english() ? "Open overview note" : "查看課程總覽筆記";
-      syllabusCompletePrimaryAction = () => {
-        dialog.close();
-        location.href = `/?document=${encodeURIComponent(info.overviewDocumentId)}`;
-      };
-      secondaryBtn.hidden = false;
-      secondaryBtn.textContent = english() ? "Go to Courses" : "前往課程管理";
-      syllabusCompleteSecondaryAction = () => {
-        dialog.close();
-        location.href = "/courses";
-      };
-    } else {
-      primaryBtn.textContent = english() ? "Done" : "完成";
-      syllabusCompletePrimaryAction = () => dialog.close();
-      secondaryBtn.hidden = true;
-      syllabusCompleteSecondaryAction = null;
-    }
+    openScheduleReview(info.result, info.isUpdate);
+    const courseId = info.result.plan.id;
+    primaryBtn.textContent = english() ? "Confirm and open calendar" : "確認並查看月曆";
+    syllabusCompletePrimaryAction = async () => {
+      if (!(await saveScheduleReview())) return;
+      dialog.close();
+      if (location.pathname === "/courses") await window.showCourseOnCalendar?.(courseId);
+      else location.href = `/courses?calendar=${encodeURIComponent(courseId)}`;
+    };
+    secondaryBtn.hidden = !info.overviewDocumentId;
+    secondaryBtn.textContent = english() ? "Confirm and open overview" : "確認並開啟總覽筆記";
+    syllabusCompleteSecondaryAction = async () => {
+      if (!(await saveScheduleReview())) return;
+      dialog.close();
+      if (location.pathname === "/") await openDocument(info.overviewDocumentId);
+      else location.href = `/?document=${encodeURIComponent(info.overviewDocumentId)}`;
+    };
 
     if (!dialog.open) dialog.showModal();
     if (video) {
@@ -1244,14 +1354,15 @@
         video.play().catch(() => {});
       } catch { /* ignore */ }
     }
-    primaryBtn?.focus();
+    dialog.scrollTop = 0;
+    $("syllabus-start-date").focus({ preventScroll: true });
   }
 
   $("syllabus-complete-primary")?.addEventListener("click", () => {
-    if (typeof syllabusCompletePrimaryAction === "function") syllabusCompletePrimaryAction();
+    if (typeof syllabusCompletePrimaryAction === "function") syllabusCompletePrimaryAction().catch(report);
   });
   $("syllabus-complete-secondary")?.addEventListener("click", () => {
-    if (typeof syllabusCompleteSecondaryAction === "function") syllabusCompleteSecondaryAction();
+    if (typeof syllabusCompleteSecondaryAction === "function") syllabusCompleteSecondaryAction().catch(report);
   });
   $("syllabus-complete-dialog")?.addEventListener("close", () => {
     const video = $("syllabus-complete-video");
@@ -1519,16 +1630,9 @@
         unitCount,
         folderTotal,
         examCount,
-        overviewDocumentId
+        overviewDocumentId,
+        result
       });
-
-      const toastTitle = isUpdate
-        ? (english() ? `Updated syllabus · ${plannedCourseTitle}` : `課綱更新完成 · ${plannedCourseTitle}`)
-        : (english() ? `Syllabus planned · ${plannedCourseTitle}` : `課綱規劃完成 · ${plannedCourseTitle}`);
-      const toastDetail = english()
-        ? `${unitCount} units · ${folderTotal} folders ready`
-        : `已建立 ${unitCount} 個單元與 ${folderTotal} 堂授課分類`;
-      showBiiboToast(toastTitle, toastDetail);
     } catch (error) {
       if (request !== syllabusRequest) return;
       clearSyllabusStageTimer();
@@ -2546,6 +2650,51 @@
     }
   });
 
+  // Turns a pasted timetable into milestones. onFound returns how many were new.
+  window.mountTimelinePaste = (host, onFound) => {
+    if (!host) return;
+    const details = element("details", undefined, "timeline-paste");
+    const summary = element("summary");
+    const area = element("textarea");
+    area.rows = 4;
+    area.maxLength = 20000;
+    const status = element("p", undefined, "ce-hint");
+    status.setAttribute("role", "status");
+    const run = button("", async () => {
+      if (!area.value.trim()) {
+        area.focus();
+        return;
+      }
+      run.disabled = true;
+      try {
+        const { milestones } = await post("/api/schedule/extract-milestones", { text: area.value });
+        const added = milestones.length ? onFound(milestones) : 0;
+        status.textContent = !milestones.length
+          ? (english() ? "No dates found. Put each event on its own line with its date." : "沒有找到日期，請讓每個時程各佔一行並寫上日期。")
+          : (english()
+            ? `Added ${added} of ${milestones.length}. Check the titles and dates above.`
+            : `找到 ${milestones.length} 個，加入 ${added} 個，請在上方核對名稱與日期。`);
+        if (added) area.value = "";
+      } catch (error) {
+        status.textContent = friendlyError(error);
+      } finally {
+        run.disabled = false;
+      }
+    }, "ce-add-row-btn");
+    const label = () => {
+      summary.textContent = english() ? "Paste a timeline" : "貼上時程文字";
+      area.placeholder = english()
+        ? "2026/11/20 Preliminary submission\n2026/12/22 Final report"
+        : "2026/11/20 初賽上傳截止\n2026/12/22 繳交期末報告";
+      area.setAttribute("aria-label", summary.textContent);
+      run.textContent = english() ? "Find dates" : "找出日期";
+    };
+    label();
+    document.addEventListener("aita-language", label);
+    details.append(summary, area, run, status);
+    host.replaceChildren(details);
+  };
+
   const PROJECT_PALETTE = [
     { id: "mint", label_zh: "森綠", label_en: "Mint", accent: "#2d8f74", tint: "rgba(45,143,116,0.12)", ink: "#1b5e4b" },
     { id: "lavender", label_zh: "薰衣草", label_en: "Lavender", accent: "#7a68b8", tint: "rgba(122,104,184,0.13)", ink: "#4b3a84" },
@@ -2587,6 +2736,36 @@
   let projectStages = COMPETITION_TEMPLATE_STAGES();
   let projectMilestones = [];
   let projectQueuedFiles = [];
+  // Set once the project exists, so a retry after a failed upload continues instead of creating it again.
+  let createdProject = null;
+  let projectUploadedCount = 0;
+
+  const stagesKey = stages => JSON.stringify(stages.map(s => [(s.name || "").trim(), Boolean(s.official)]));
+
+  async function applyProjectTemplate(template) {
+    const edited = ![COMPETITION_TEMPLATE_STAGES(), DEV_TEMPLATE_STAGES(), []].some(t => stagesKey(t) === stagesKey(projectStages));
+    if (edited && !(await window.biiboConfirm({
+      title: english() ? "Replace your categories?" : "要取代目前的分類嗎？",
+      message: english() ? "The categories you edited will be replaced by the template." : "你改過的分類會換成模板的內容。",
+      confirmLabel: english() ? "Replace" : "取代",
+      tone: "primary"
+    }))) return;
+    projectStages = template;
+    renderProjectStagesList();
+  }
+
+  function queueProjectFiles(files) {
+    const supported = files.filter(f => /\.(pdf|md|txt)$/i.test(f.name));
+    const key = f => `${f.webkitRelativePath || f.name}:${f.size}:${f.lastModified}`;
+    const known = new Set(projectQueuedFiles.map(key));
+    projectQueuedFiles.push(...supported.filter(f => !known.has(key(f)) && known.add(key(f))));
+    const skipped = files.filter(f => !supported.includes(f)).map(f => f.name);
+    const names = skipped.slice(0, 3).join(english() ? ", " : "、") + (skipped.length > 3 ? "…" : "");
+    $("project-files-note").textContent = skipped.length
+      ? (english() ? `Skipped ${skipped.length} unsupported file(s): ${names}` : `略過 ${skipped.length} 個不支援的檔案：${names}`)
+      : "";
+    updateProjectFilesSummary();
+  }
 
   function renderProjectColorGrid() {
     const grid = $("project-color-grid");
@@ -2682,23 +2861,46 @@
       titleIn.value = ms.title || "";
       titleIn.placeholder = english() ? "Milestone title" : "里程碑名稱（如：初賽繳交）";
       titleIn.addEventListener("input", () => { ms.title = titleIn.value; });
+      titleIn.setAttribute("aria-label", english() ? "Milestone title" : "里程碑名稱");
       const dateIn = element("input", undefined, "project-ms-date");
       dateIn.type = "date";
       dateIn.value = ms.date || "";
-      dateIn.addEventListener("input", () => { ms.date = dateIn.value; });
+      dateIn.setAttribute("aria-label", english() ? "Milestone date" : "里程碑日期");
+      const hint = element("p", english() ? "No date yet, so it will not be on the calendar" : "還沒有日期，不會出現在月曆上", "ce-exam-hint is-missing");
+      const syncHint = () => { hint.hidden = Boolean(ms.date) || !(ms.title || "").trim(); };
+      titleIn.addEventListener("input", syncHint);
+      dateIn.addEventListener("input", () => { ms.date = dateIn.value; syncHint(); });
+      syncHint();
       const rmBtn = button("×", () => {
         projectMilestones.splice(idx, 1);
         renderProjectMilestonesList();
       }, "ce-row-remove");
       rmBtn.setAttribute("aria-label", english() ? "Remove milestone" : "移除里程碑");
       row.append(titleIn, dateIn, rmBtn);
-      list.append(row);
+      list.append(row, hint);
     });
   }
 
   function updateProjectFilesSummary() {
     const el = $("project-files-summary");
     if (!el) return;
+    const listEl = $("project-files-list");
+    listEl.hidden = !projectQueuedFiles.length;
+    listEl.replaceChildren(...projectQueuedFiles.map((file, index) => {
+      const row = element("li");
+      const name = element("span", file.webkitRelativePath || file.name, "project-file-name");
+      name.title = name.textContent;
+      const size = element("span", file.size >= 1048576 ? `${(file.size / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(file.size / 1024))} KB`, "project-file-size");
+      const remove = button("×", () => {
+        projectQueuedFiles.splice(index, 1);
+        updateProjectFilesSummary();
+        (listEl.querySelectorAll("button")[Math.min(index, projectQueuedFiles.length - 1)] || $("project-files")).focus();
+      }, "ce-row-remove");
+      remove.setAttribute("aria-label", english() ? `Remove ${file.name}` : `移除 ${file.name}`);
+      row.append(name, size, remove);
+      return row;
+    }));
+    syncProjectSubmit();
     if (!projectQueuedFiles.length) {
       el.textContent = english() ? "Supports PDF, Markdown, TXT" : "支援 PDF、Markdown、TXT";
       return;
@@ -2737,7 +2939,27 @@
     } else {
       out.push(...(dataTransfer?.files || []));
     }
-    return out.filter(f => /\.(pdf|md|txt)$/i.test(f.name));
+    return out;
+  }
+
+  async function pickUnusedProjectColor() {
+    try {
+      const { courses } = await get("/api/courses");
+      const used = new Set(courses.map(c => c.schedule?.color));
+      const next = PROJECT_PALETTE.find(entry => !used.has(entry.id)) || PROJECT_PALETTE[courses.length % PROJECT_PALETTE.length];
+      projectColor = next.id;
+      renderProjectColorGrid();
+    } catch { /* the default color still works */ }
+  }
+
+  function syncProjectSubmit() {
+    // The saved project no longer follows this form, so only its files stay editable.
+    $("project-details").disabled = Boolean(createdProject);
+    $("project-submit").textContent = !createdProject
+      ? tr("建立專案")
+      : projectQueuedFiles.length
+        ? (english() ? "Continue import" : "繼續匯入")
+        : (english() ? "Finish" : "完成");
   }
 
   function resetProjectCreateForm() {
@@ -2746,7 +2968,11 @@
     projectStages = COMPETITION_TEMPLATE_STAGES();
     projectMilestones = [];
     projectQueuedFiles = [];
+    createdProject = null;
+    projectUploadedCount = 0;
     $("project-status").textContent = "";
+    $("project-files-note").textContent = "";
+    syncProjectSubmit();
     renderProjectColorGrid();
     renderProjectStagesList();
     renderProjectMilestonesList();
@@ -2754,20 +2980,25 @@
   }
 
   window.openNewProjectModal = () => {
-    resetProjectCreateForm();
+    // Reopening after a failed upload keeps the project and the files that are still waiting.
+    if (!createdProject) {
+      resetProjectCreateForm();
+      pickUnusedProjectColor();
+    }
     window.showIntakeDialog?.("project");
     $("project-title")?.focus();
   };
 
   if ($("project-create-form")) {
     resetProjectCreateForm();
-    $("project-tpl-competition")?.addEventListener("click", () => {
-      projectStages = COMPETITION_TEMPLATE_STAGES();
-      renderProjectStagesList();
-    });
-    $("project-tpl-dev")?.addEventListener("click", () => {
-      projectStages = DEV_TEMPLATE_STAGES();
-      renderProjectStagesList();
+    $("project-tpl-competition")?.addEventListener("click", () => applyProjectTemplate(COMPETITION_TEMPLATE_STAGES()).catch(report));
+    $("project-tpl-dev")?.addEventListener("click", () => applyProjectTemplate(DEV_TEMPLATE_STAGES()).catch(report));
+    window.mountTimelinePaste($("project-timeline-paste"), found => {
+      const known = new Set(projectMilestones.map(m => `${(m.title || "").trim().toLowerCase()}::${m.date}`));
+      const added = found.filter(m => !known.has(`${m.title.toLowerCase()}::${m.date}`));
+      projectMilestones = [...projectMilestones.filter(m => (m.title || "").trim() || m.date), ...added.map(m => ({ title: m.title, date: m.date }))];
+      renderProjectMilestonesList();
+      return added.length;
     });
     $("project-add-stage")?.addEventListener("click", () => {
       projectStages.push({ name: "", official: false });
@@ -2780,17 +3011,15 @@
       $("project-milestones-list")?.querySelector(".project-ms-edit-row:last-child input")?.focus();
     });
     $("project-files")?.addEventListener("change", () => {
-      const files = [...($("project-files")?.files || [])].filter(f => /\.(pdf|md|txt)$/i.test(f.name));
-      projectQueuedFiles = files;
-      updateProjectFilesSummary();
+      queueProjectFiles([...($("project-files")?.files || [])]);
+      $("project-files").value = "";
     });
     $("project-pick-folder")?.addEventListener("click", () => {
       $("project-folder-files")?.click();
     });
     $("project-folder-files")?.addEventListener("change", () => {
-      const files = [...($("project-folder-files")?.files || [])].filter(f => /\.(pdf|md|txt)$/i.test(f.name));
-      projectQueuedFiles = files;
-      updateProjectFilesSummary();
+      queueProjectFiles([...($("project-folder-files")?.files || [])]);
+      $("project-folder-files").value = "";
     });
 
     const pDrop = $("project-dropzone");
@@ -2816,13 +3045,8 @@
         depth = 0;
         pDrop.classList.remove("is-dragover");
         const dropped = await collectDroppedFiles(e.dataTransfer);
-        if (!dropped.length) {
-          $("project-status").textContent = tr("僅支援 PDF、Markdown 或 TXT 檔案。");
-          return;
-        }
-        projectQueuedFiles = dropped;
         $("project-status").textContent = "";
-        updateProjectFilesSummary();
+        queueProjectFiles(dropped);
       });
     }
 
@@ -2846,7 +3070,7 @@
       submitBtn.disabled = true;
       status.textContent = english() ? "Creating project workspace…" : "正在建立專案工作區…";
       try {
-        const res = await post("/api/courses", {
+        const res = createdProject || await post("/api/courses", {
           workspace_type: "project",
           course_title: title,
           summary: $("project-summary").value.trim(),
@@ -2855,6 +3079,7 @@
           stages,
           exams
         });
+        createdProject = res;
         const createdPlan = res.plan;
         const createdStages = Array.isArray(res.created_stages) ? res.created_stages : [];
         const targetStageName = ($("project-target-stage")?.value || "").replace(/\s+/g, " ").trim();
@@ -2867,9 +3092,14 @@
           status.textContent = english()
             ? `Importing ${importedCount} file(s)…`
             : `正在匯入 ${importedCount} 份資料…`;
-          await window.uploadMaterialFiles(projectQueuedFiles, {
+          await window.uploadMaterialFiles([...projectQueuedFiles], {
             folderId: targetFolderId,
             official: targetOfficial,
+            onUploaded: file => {
+              projectUploadedCount++;
+              projectQueuedFiles = projectQueuedFiles.filter(f => f !== file);
+              updateProjectFilesSummary();
+            },
             onProgress: (done, total) => {
               status.textContent = english()
                 ? `Queued ${done} / ${total} files…`
@@ -2883,17 +3113,29 @@
         courseRequest++;
         await refreshDocuments();
         await refreshCoursePlan();
-        if (typeof window.refreshCoursesView === "function") await window.refreshCoursesView();
+        const uploadedCount = projectUploadedCount;
+        const datedCount = (createdPlan.exams || []).filter(ex => ex.resolved_date).length;
         resetProjectCreateForm();
         $("import-dialog")?.close();
+        if (location.pathname === "/courses" && datedCount) await window.showCourseOnCalendar?.(createdPlan.id);
+        else if (typeof window.refreshCoursesView === "function") await window.refreshCoursesView();
         showBiiboToast(
           english() ? `Project created · ${title}` : `專案建立完成 · ${title}`,
           english()
-            ? `${createdStages.length} categories ready${importedCount ? ` · imported ${importedCount} file(s)` : ""}`
-            : `已建立 ${createdStages.length} 個分類${importedCount ? `並匯入 ${importedCount} 份資料` : ""}`
+            ? `${createdStages.length} categories${uploadedCount ? ` · ${uploadedCount} file(s) importing` : ""}${datedCount ? ` · ${datedCount} date(s) on the calendar` : ""}`
+            : `已建立 ${createdStages.length} 個分類${uploadedCount ? `，${uploadedCount} 份資料正在解析` : ""}${datedCount ? `，${datedCount} 個日期已排上月曆` : ""}`
         );
       } catch (error) {
-        status.textContent = friendlyError(error);
+        const reason = friendlyError(error);
+        status.textContent = createdProject
+          ? (english()
+            ? `The project was created, but ${projectQueuedFiles.length} file(s) were not imported. ${reason}`
+            : `專案已建立，但還有 ${projectQueuedFiles.length} 份資料沒匯入。${reason}`)
+          : reason;
+        if (createdProject) {
+          syncProjectSubmit();
+          if (typeof window.refreshCoursesView === "function") await window.refreshCoursesView().catch(() => {});
+        }
       } finally {
         submitBtn.disabled = false;
       }

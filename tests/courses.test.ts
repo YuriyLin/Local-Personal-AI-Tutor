@@ -1,13 +1,10 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { after, test } from 'node:test';
+import { test } from 'node:test';
+import { enterSandbox } from './helpers.js';
 
-const originalCwd = process.cwd();
-const suiteRoot = process.env.BIIBO_SUITE_ROOT;
-const sandbox = fs.mkdtempSync(path.join(suiteRoot || os.tmpdir(), 'biibo-courses-test-'));
-process.chdir(sandbox);
+enterSandbox('courses');
 const {
   COURSE_PALETTE,
   createCalendarEvent,
@@ -22,14 +19,6 @@ const {
   updateFullCourse,
 } = await import('../src/courses.js');
 const { loadStore, persistStoreNow, store } = await import('../src/store.js');
-
-after(() => {
-  process.chdir(originalCwd);
-  if (!suiteRoot) {
-    assert.ok(sandbox.startsWith(path.join(os.tmpdir(), 'biibo-courses-test-')));
-    fs.rmSync(sandbox, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-  }
-});
 
 const STORE_FILE = path.join(process.cwd(), 'data', 'biibo-store.json');
 

@@ -77,7 +77,7 @@ export function sanitizeLatexDelimiters(source: string): string {
   // 2. Temporarily shield paired $$...$$ blocks before checking inline $.
   const blockPlaceholders: Array<{ token: string; raw: string }> = [];
   let bIdx = 0;
-  working = working.replace(/(^|[^\\])\$\$([\s\S]+?)\$\$/g, (match, lead: string, expr: string) => {
+  working = working.replace(/(^|[^\\])\$\$([\s\S]+?)\$\$/g, (_match, lead: string, expr: string) => {
     const token = `BIIBODISPMATH${bIdx++}END`;
     blockPlaceholders.push({ token, raw: `${lead}$$${expr}$$` });
     return token;
@@ -462,7 +462,9 @@ export function normalizeMarkdownTables(source: string): string {
   return out.join('\n');
 }
 
-const INLINE_STEP_RE = /(^|[：:；;。？?]|\s)[ \t]*[(（]?([1-9])(?:[)）]|\.(?=\s))[ \t]*/g;
+// A parenthesised marker such as "(1)" starts a step only at the line start or after list
+// punctuation; after a plain space it is usually a reference ("式 (1) 與式 (2)") and is left alone.
+const INLINE_STEP_RE = /(?:(^|[：:；;。？?])[ \t]*[(（]?|(\s)[ \t]*)([1-9])(?:[)）]|\.(?=\s))[ \t]*/g;
 
 /**
  * Small models often write "…順序：1) …；2) …；3) …" as one paragraph. Puts each
@@ -475,8 +477,8 @@ export function breakInlineSteps(source: string): string {
     return part.split('\n').map((line) => {
       const steps: { start: number; end: number; lead: string }[] = [];
       for (const match of line.matchAll(INLINE_STEP_RE)) {
-        if (Number(match[2]) !== steps.length + 1) continue;
-        steps.push({ start: match.index, end: match.index + match[0].length, lead: match[1].trim() });
+        if (Number(match[3]) !== steps.length + 1) continue;
+        steps.push({ start: match.index, end: match.index + match[0].length, lead: (match[1] ?? match[2] ?? '').trim() });
       }
       if (steps.length < 2) return line;
       const intro = `${line.slice(0, steps[0].start)}${steps[0].lead}`.trim();

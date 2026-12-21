@@ -14,11 +14,13 @@ import {
   WEEK_TYPES,
   WeekType,
   WorkspaceType,
+  folderSubtree,
   inferWorkspaceType,
   persistStoreNow,
   store,
 } from './store.js';
 import { sanitizeLatexDelimiters } from './markdown.js';
+import { outlineSyllabus } from './syllabus.js';
 import {
   StudyHttpError,
   buildOverviewMarkdown,
@@ -278,11 +280,23 @@ export function parseExplicitDate(raw: string, fallbackYear?: number, anchorMont
     }
   }
 
-  // Optional year-less formats when fallbackYear is provided (e.g. "10月15日", "11/12")
+  // Optional year-less formats when fallbackYear is provided (e.g. "10月15日", "11/12", "Nov. 2")
   if (fallbackYear && Number.isInteger(fallbackYear)) {
     // M/D is only read at the start of the string so "HW 1/3" or "chapters 3/4" are not taken as dates.
+    // A leading weekday ("Thu 12/10", "週四 12/10") is allowed.
+    const bare = text.trim().replace(/^\(?\s*(?:(?:星期|週|周|禮拜)[一二三四五六日天]|(?:mon|tue|wed|thu|fri|sat|sun)[a-z]*\.?)[),:\s]*/i, '');
+    // Capitalized month names only, so "students may 3" is not taken as a date.
+    const names = '([A-Z][a-zA-Z]{2,8})';
+    const monthFirst = text.match(new RegExp(`\\b${names}\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?\\b`));
+    const dayFirst = text.match(new RegExp(`\\b(\\d{1,2})(?:st|nd|rd|th)?\\s+${names}\\b`));
+    const named = monthFirst && MONTH_NAME_MAP[monthFirst[1].toLowerCase()]
+      ? ['', String(MONTH_NAME_MAP[monthFirst[1].toLowerCase()]), monthFirst[2]]
+      : dayFirst && MONTH_NAME_MAP[dayFirst[2].toLowerCase()]
+        ? ['', String(MONTH_NAME_MAP[dayFirst[2].toLowerCase()]), dayFirst[1]]
+        : null;
     const short = text.match(/(\d{1,2})\s*月\s*(\d{1,2})\s*日?/) ||
-      text.trim().match(/^(\d{1,2})\/(\d{1,2})(?=$|\s|\()/);
+      bare.match(/^(\d{1,2})\/(\d{1,2})(?=$|\s|\()/) ||
+      named;
     if (short) {
       const month = Number(short[1]);
       // A month well before the term start belongs to the next calendar year (e.g. a January final).
@@ -293,6 +307,35 @@ export function parseExplicitDate(raw: string, fallbackYear?: number, anchorMont
   }
 
   return null;
+}
+
+/** The calendar year a term starts in: "2026 Fall", "115學年度第1學期" (ROC year) and similar. Null when not stated. */
+export function syllabusTermYear(text: string): number | null {
+  const normalized = text.normalize('NFKC');
+  const roc = /(1\d{2})\s*學年度?\s*(?:第?\s*([12一二上下])\s*學?期?)?/.exec(normalized);
+  if (roc) return Number(roc[1]) + 1911 + (/[2二下]/.test(roc[2] || '') ? 1 : 0);
+  const years = [...new Set([...normalized.slice(0, 1500).matchAll(/(?<!\d)(20[2-4]\d)(?!\d)/g)].map((match) => Number(match[1])))];
+  return years.length === 1 ? years[0] : null;
+}
+
+const WEEKDAY_MENTIONS: Array<[RegExp, number]> = [
+  [/\bsun(?:day)?\b/i, 0],
+  [/\bmon(?:day)?\b/i, 1],
+  [/\btue(?:s|sday)?\b/i, 2],
+  [/\bwed(?:nesday)?\b/i, 3],
+  [/\bthu(?:r|rs|rsday)?\b/i, 4],
+  [/\bfri(?:day)?\b/i, 5],
+  [/\bsat(?:urday)?\b/i, 6],
+];
+
+/** Keeps only the weekdays a model reported that the syllabus text really mentions, like the check on AI dates. */
+export function weekdaysInSource(sourceText: string, weekdays: number[]): number[] {
+  const text = sourceText.normalize('NFKC');
+  const mentioned = new Set<number>(WEEKDAY_MENTIONS.filter(([re]) => re.test(text)).map(([, day]) => day));
+  for (const match of text.matchAll(/(?:星期|週|周|禮拜|\()\s*([一二三四五六日天](?:[\s、,/&與和]*[一二三四五六日天])*)/g)) {
+    for (const char of match[1]) if ('日一二三四五六天'.includes(char)) mentioned.add('日一二三四五六天'.indexOf(char) % 7);
+  }
+  return weekdays.filter((day) => mentioned.has(day));
 }
 
 /**
@@ -365,6 +408,19 @@ export function detectScheduleFromSyllabusText(sourceText: string): {
           detectedStartDate = found;
           break;
         }
+      }
+    }
+  }
+
+  // Priority 3: a year-less Week 1 date ("Week 1 | 9/8"), only when the syllabus itself names the academic year.
+  if (!detectedStartDate) {
+    const year = syllabusTermYear(normalized);
+    const firstWeek = year ? outlineSyllabus(sourceText).weeks.find((week) => week.number === 1) : undefined;
+    for (const item of firstWeek?.items || []) {
+      const found = parseExplicitDate(item, year!);
+      if (found) {
+        detectedStartDate = found;
+        break;
       }
     }
   }
@@ -524,7 +580,8 @@ function validateExamsInput(raw: unknown): CourseExamMilestone[] {
   return exams;
 }
 
-async function syncOverviewNote(params: {
+// Creates the pinned overview note or updates it. A note the user has edited is only ever appended to.
+export async function syncOverviewNote(params: {
   existingNoteId: string | null;
   courseTitle: string;
   summary: string;
@@ -532,6 +589,8 @@ async function syncOverviewNote(params: {
   weeks: CourseWeekPlan[];
   exams: CourseExamMilestone[];
   stages?: Array<{ name: string; official?: boolean; material_count?: number }>;
+  /** Title of the section appended to an edited course note. */
+  courseUpdateLabel?: string;
 }): Promise<{ noteId: string; docId: string; updateMode: 'created' | 'updated' | 'appended' }> {
   const en = isEn();
   const wsType = params.workspaceType || 'course';
@@ -569,8 +628,8 @@ async function syncOverviewNote(params: {
             ? `## Project Update (${formatTimestamp()})`
             : `## 專案更新（${formatTimestamp()}）`
           : en
-            ? `## Course Update (${formatTimestamp()})`
-            : `## 課綱調整（${formatTimestamp()}）`;
+            ? `## ${params.courseUpdateLabel || 'Course Update'} (${formatTimestamp()})`
+            : `## ${params.courseUpdateLabel || '課綱調整'}（${formatTimestamp()}）`;
       finalMarkdown = `${prevDoc.markdown.trimEnd()}\n\n---\n\n${heading}\n\n${overviewMarkdown}`;
       finalTitle = prevDoc.name;
       updateMode = 'appended';
@@ -606,18 +665,8 @@ async function syncOverviewNote(params: {
   return { noteId, docId, updateMode };
 }
 
-function countDocsInFolderSubtree(folderId: string): number {
-  const folderIds = new Set<string>([folderId]);
-  let changed = true;
-  while (changed) {
-    changed = false;
-    for (const f of store.folders.values()) {
-      if (f.parent_id && folderIds.has(f.parent_id) && !folderIds.has(f.id)) {
-        folderIds.add(f.id);
-        changed = true;
-      }
-    }
-  }
+export function countDocsInFolderSubtree(folderId: string): number {
+  const folderIds = folderSubtree([folderId]);
   let count = 0;
   for (const doc of store.documents.values()) {
     if (!doc.active || doc.kind === 'personal') continue;
@@ -1082,7 +1131,18 @@ export async function updateFullCourse(courseId: string, payload: CourseMutation
   const nextExams = payload.exams !== undefined ? validateExamsInput(payload.exams) : previous.exams;
   const stageSummaries = workspaceType === 'project' ? collectCourseStagesSummary(previous.id, rootFolder.id) : undefined;
 
-  const overview = await syncOverviewNote({
+  // Changing only the color, weekdays or start date leaves the overview note as it is.
+  const overviewDoc = previous.overview_note_id
+    ? store.documents.get(store.personalNotes.get(previous.overview_note_id)?.document_id || '')
+    : undefined;
+  const overviewUnchanged = Boolean(overviewDoc?.active) && workspaceType === 'course' && inferWorkspaceType(previous) === 'course' &&
+    JSON.stringify([courseTitle, summary, nextWeeks, nextExams]) ===
+      JSON.stringify([previous.course_title, previous.summary, previous.weeks, previous.exams]);
+  const overview = overviewUnchanged ? {
+    noteId: previous.overview_note_id,
+    docId: previous.overview_document_id,
+    updateMode: 'unchanged' as const,
+  } : await syncOverviewNote({
     existingNoteId: previous.overview_note_id,
     courseTitle,
     summary,
@@ -1119,6 +1179,26 @@ export async function updateFullCourse(courseId: string, payload: CourseMutation
   };
 }
 
+// Rewrites the overview note from the plan, then saves both. New milestones reach the plan only once the note is written.
+async function savePlanWithOverview(plan: CoursePlanRecord, nextExams?: CourseExamMilestone[]) {
+  const workspaceType = inferWorkspaceType(plan);
+  const overview = await syncOverviewNote({
+    existingNoteId: plan.overview_note_id,
+    courseTitle: plan.course_title,
+    summary: plan.summary,
+    workspaceType,
+    weeks: plan.weeks,
+    exams: nextExams ?? plan.exams,
+    stages: workspaceType === 'project' ? collectCourseStagesSummary(plan.id, plan.root_folder_id) : undefined,
+  });
+  if (nextExams) plan.exams = nextExams;
+  plan.overview_note_id = overview.noteId;
+  plan.overview_document_id = overview.docId;
+  plan.updated_at = new Date().toISOString();
+  persistStoreNow();
+  return overview;
+}
+
 export async function addCourseMilestone(courseId: string, input: EditableExamInput) {
   const en = isEn();
   const plan = store.coursePlans.get(courseId);
@@ -1134,22 +1214,7 @@ export async function addCourseMilestone(courseId: string, input: EditableExamIn
     throw new StudyHttpError(422, en ? `A workspace can contain at most ${maxExams} milestones.` : `最多可包含 ${maxExams} 個里程碑。`);
   }
   const nextExams = [...plan.exams, validated[0]];
-  const wsType = inferWorkspaceType(plan);
-  const stageSummaries = wsType === 'project' ? collectCourseStagesSummary(plan.id, plan.root_folder_id) : undefined;
-  const overview = await syncOverviewNote({
-    existingNoteId: plan.overview_note_id,
-    courseTitle: plan.course_title,
-    summary: plan.summary,
-    workspaceType: wsType,
-    weeks: plan.weeks,
-    exams: nextExams,
-    stages: stageSummaries,
-  });
-  plan.exams = nextExams;
-  plan.overview_note_id = overview.noteId;
-  plan.overview_document_id = overview.docId;
-  plan.updated_at = new Date().toISOString();
-  persistStoreNow();
+  await savePlanWithOverview(plan, nextExams);
   return { plan, milestone: validated[0] };
 }
 
@@ -1167,22 +1232,7 @@ export async function updateCourseMilestoneNotes(courseId: string, examIndex: nu
   }
   const cleanNotes = rawNotes.replace(/\r\n?/g, '\n').trim().slice(0, 300);
   const nextExams = plan.exams.map((ex, idx) => (idx === examIndex ? { ...ex, notes: cleanNotes } : ex));
-  const wsType = inferWorkspaceType(plan);
-  const stageSummaries = wsType === 'project' ? collectCourseStagesSummary(plan.id, plan.root_folder_id) : undefined;
-  const overview = await syncOverviewNote({
-    existingNoteId: plan.overview_note_id,
-    courseTitle: plan.course_title,
-    summary: plan.summary,
-    workspaceType: wsType,
-    weeks: plan.weeks,
-    exams: nextExams,
-    stages: stageSummaries,
-  });
-  plan.exams = nextExams;
-  plan.overview_note_id = overview.noteId;
-  plan.overview_document_id = overview.docId;
-  plan.updated_at = new Date().toISOString();
-  persistStoreNow();
+  await savePlanWithOverview(plan, nextExams);
   return { plan, milestone: nextExams[examIndex] };
 }
 
@@ -1197,21 +1247,7 @@ export async function ensureCourseOverviewNote(courseId: string) {
   if (existingNote && existingDoc && existingDoc.active) {
     return { plan, note_id: existingNote.id, document_id: existingDoc.id, created: false };
   }
-  const wsType = inferWorkspaceType(plan);
-  const stageSummaries = wsType === 'project' ? collectCourseStagesSummary(plan.id, plan.root_folder_id) : undefined;
-  const overview = await syncOverviewNote({
-    existingNoteId: plan.overview_note_id,
-    courseTitle: plan.course_title,
-    summary: plan.summary,
-    workspaceType: wsType,
-    weeks: plan.weeks,
-    exams: plan.exams,
-    stages: stageSummaries,
-  });
-  plan.overview_note_id = overview.noteId;
-  plan.overview_document_id = overview.docId;
-  plan.updated_at = new Date().toISOString();
-  persistStoreNow();
+  const overview = await savePlanWithOverview(plan);
   return { plan, note_id: overview.noteId, document_id: overview.docId, created: true };
 }
 
@@ -1255,6 +1291,7 @@ export function createCalendarEvent(
     notes?: unknown;
     source?: unknown;
     batch_id?: unknown;
+    task_key?: unknown;
   },
   deferPersist = false
 ): CalendarEventRecord {
@@ -1293,6 +1330,7 @@ export function createCalendarEvent(
     completed: false,
     ...(source !== 'manual' ? { source } : {}),
     ...(batchId ? { batch_id: batchId } : {}),
+    ...(typeof input.task_key === 'string' && input.task_key ? { task_key: input.task_key.slice(0, 240) } : {}),
     created_at: now,
     updated_at: now,
   };

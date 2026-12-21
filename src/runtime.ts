@@ -303,6 +303,43 @@ export function resolveRuntime(
 // 2.5 keeps a margin for code, digits and JSON escapes. Comparing raw bytes to tokens used only ~20–25% of a 4K window for Chinese.
 export const BYTES_PER_TOKEN_ESTIMATE = 2.5;
 
+/**
+ * Upper-bound token estimate for chat messages. Byte budgets assume about 2.5 bytes per token,
+ * which digits, symbols and code can undercut (a digit is often one token), so a request is
+ * checked again in tokens before it is sent.
+ */
+export function estimatePromptTokens(messages: Array<{ role: string; content: string }>): number {
+  let tokens = 0;
+  for (const message of messages) {
+    tokens += 8;
+    for (const char of message.content) {
+      if (char.codePointAt(0)! > 0x7f) tokens += 1;
+      else if (char >= '0' && char <= '9') tokens += 1;
+      else if ((char >= 'A' && char <= 'Z') || (char >= 'a' && char <= 'z')) tokens += 0.3;
+      else if (char === ' ' || char === '\n' || char === '\t' || char === '\r') tokens += 0.25;
+      else tokens += 0.6;
+    }
+  }
+  return Math.ceil(tokens);
+}
+
+/**
+ * Ollama silently drops the start of a prompt (the system instructions) when it exceeds num_ctx.
+ * Returns a context large enough for the estimated prompt plus output, rounded up to 512 and
+ * capped at the model limit (or twice the requested context when the limit is unknown).
+ */
+export function ollamaContextFor(
+  requested: number,
+  maxTokens: number,
+  messages: Array<{ role: string; content: string }>,
+  modelLimit: number | null
+): number {
+  const needed = estimatePromptTokens(messages) + maxTokens + 64;
+  if (needed <= requested) return requested;
+  const cap = Math.max(requested, Math.min(modelLimit ?? requested * 2, 32_768));
+  return Math.min(cap, Math.ceil(needed / 512) * 512);
+}
+
 export function inputByteBudget(context: number, output: number, inputLimit?: number | null): number {
   const reserved = Math.max(256, Math.ceil(context * 0.1));
   const tokens = Math.max(0, Math.min(context - output, inputLimit ?? context) - reserved);

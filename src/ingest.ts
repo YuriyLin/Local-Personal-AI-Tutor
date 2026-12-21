@@ -959,10 +959,6 @@ export function semanticChunksFor(blocks: Block[]): SemanticChunk[] {
   return results;
 }
 
-export function chunksFor(blocks: Block[]): Array<[number, string]> {
-  return semanticChunksFor(blocks).map((chunk) => [chunk.blocks[0] ?? 0, chunk.text]);
-}
-
 function indexDocumentChunks(doc: DocumentRecord): number {
   const chunkList = semanticChunksFor(doc.blocks);
   let count = 0;

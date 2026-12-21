@@ -12,7 +12,7 @@ BIIBO brings lecture slides, PDFs, notes, and AI chats into one workspace. Cours
 
 ### 1. Unified Three-Pane Workspace & Course Library
 
-Browse all courses and materials in `/library` with instant search and type filtering, then open the three-pane workspace to navigate weekly course folders, read original PDFs or parsed content on the exact same physical page, highlight in four colors, and chat with BIIBO side by side.
+Browse all courses and materials in `/library` with instant search and type filtering (12 cards at a time, with more loading as you scroll), then open the three-pane workspace to navigate weekly course folders, read original PDFs or parsed content on the exact same physical page, highlight in four colors, and chat with BIIBO side by side.
 
 **Study Workspace**
 
@@ -164,10 +164,15 @@ Quiz history and its derived weakness profile are stored separately in `BIIBO_DA
 | :--- | :--- |
 | **Import PDFs or MinerU ZIPs** | Click **+ Import** in `/library` or the sidebar. Upload a PDF (parsed automatically by local MinerU with PDF.js fallback), or select both a PDF and its MinerU results `.zip`. |
 | **Plan a Course from Syllabus** | Open **Import → Syllabus plan**, upload a PDF/image, paste a screenshot (`Ctrl+V`/`Cmd+V`), or paste text, then click **Start AI planning**. BIIBO runs the 3-stage automated flow to build weekly folders and a pinned course overview note. |
+| **Confirm Dates After Import** | The finish screen lists the start date, class weekdays, exams and deadlines BIIBO found. Correct them there, then choose **Confirm and open calendar**. Without a start date, weeks cannot be placed on the calendar; BIIBO suggests one when a dated exam allows it. Re-importing a syllabus keeps milestones you added and lists changed dates. |
+| **Create a Project with Milestones** | Open **Import → New Project**. Start from a built-in template (competition, or development / capstone) and adjust its folders as needed. Paste a timetable under **Paste a timeline** to fill in milestones, review the file list, then create the project. If an upload fails, **Continue import** resumes with the remaining files. |
+| **Plan Study Time** | On **Courses**, open **BIIBO Smart Schedule**, choose the window, daily limit and weekdays to leave free, then review the preview before applying it. It never plans work after its deadline and lists anything that did not fit. |
 | **Link Markdown Notes to PDF Pages** | In a UTF-8 Markdown file, add `<!-- page: N -->` (1-based physical page number) on its own line below a heading, then pick the matching source PDF during import. |
 | **Mark Official Course Policies** | Check **official announcement** when importing syllabus rules or grading policies so BIIBO treats them as authoritative references. |
 | **Switch AI Engines** | Open **Settings** to switch between **Local Models** (Ollama / LM Studio), **Local CLI** (Antigravity / Claude Code / Codex), and **Cloud API**. Cloud keys entered in the UI are saved locally to the Git-ignored `data/provider-keys.json`. |
-| **Review & Export Conversations** | Open **Conversations** in the top bar to preview past threads and batch-export selected chats as **AITA JSON** or **Markdown**. Each new turn records its time and the AI CUP stage chosen beside the question box (task, data, modeling, submission, review), and both appear in the preview and exports; older turns have no time. |
+| **Review & Export Conversations** | Open **Conversations** in the top bar to preview past threads and batch-export selected chats as **AITA JSON** or **Markdown**. Each new turn records its time, which appears in the preview and exports; older turns have no time. |
+| **Keep an Uneditable Turn Log** | Every tutor reply is also appended to `turn-log.jsonl` in `BIIBO_DATA_DIR` (default `./data`) with its time, stage, mode, hint tier, retrieved passages and output-check result. Deleting or importing conversations does not change this file. Each line holds the hash of the previous line, so `GET /api/turn-log/verify` reports the first line that was edited, removed or reordered. Download it with `GET /api/turn-log`. |
+| **Delete a Course or Project** | Choose **Delete course** from the course menu. **Remove the course plan only** keeps every material, note, folder and conversation. **Also delete its content** shows what it will remove, then deletes the course folders and the materials and notes filed in them, the course overview note, conversation turns labelled with the course (a conversation that also has other turns keeps them), quiz history for those materials, and smart-schedule and review events. Calendar events you added yourself are kept and unlinked, and notes filed outside the course are kept. The store, the removed files and quiz history are first copied to `data/backups/course-delete-<time>-<id>/`; restore from there by stopping the server and copying the files back into `data/`. The turn log is never changed. |
 
 ### Upgrade from Python AITA & Backups
 

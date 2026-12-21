@@ -9,8 +9,10 @@ import { migrateLegacyStore } from './src/migrate.js';
 import { breakInlineSteps, renderMarkdown } from './src/markdown.js';
 import { autoTopK, DEFAULT_RUNTIME, knownModelLimits, modelCapabilities, providerGroupFor, readRuntime, recommendedAutoProfile, resolveRuntime } from './src/runtime.js';
 import { animateMascotAssets, getMascotStatus } from './src/mascot.js';
-import { inferWorkspaceType, isCliProvider, isDocumentOfficial, isFolderOfficial, nextSeq, loadStore, persistStoreNow, Preferences, pruneInactiveDocuments, pruneOldJobs, readCliOptions, schedulePersist, store } from './src/store.js';
+import { folderSubtree, inferWorkspaceType, isCliProvider, isDocumentOfficial, nextSeq, loadStore, persistStoreNow, Preferences, pruneInactiveDocuments, pruneOldJobs, readCliOptions, schedulePersist, store } from './src/store.js';
 import { clearVectors, loadVectorCache, pruneOrphanVectors, saveVectorCacheNow, scheduleVectorCacheSave } from './src/vectorStore.js';
+import { appendTurnLog, turnLogPath, verifyTurnLog } from './src/turnLog.js';
+import { deleteCourseWithContent, previewCourseContentDelete } from './src/courseDelete.js';
 import type { CoursePlanRecord, RecordEntry } from './src/store.js';
 import {
   archiveCourseMaterials,
@@ -43,7 +45,9 @@ import {
   applySmartScheduleTasks,
   clearSmartScheduleEvents,
   generateSmartSchedulePlan,
+  todayIsoDate,
 } from './src/scheduler.js';
+import { extractMilestonesFromText, resolveCourseTimeline } from './src/timeline.js';
 import {
   discoverCliModels,
   discoverEngines,
@@ -61,7 +65,7 @@ import {
   testEngineConnection,
 } from './src/llm.js';
 import { clearRetrievalCaches, courseEvidence, courseHistory, evidenceRows, expandPageEvidence, expandTextEvidence, generateAnswer, policyQuestion, retrieveWithRetry, searchQuery } from './src/tutor.js';
-import { embeddingModel, hasModelReliabilityCaution, mineruUrl, MODEL_RELIABILITY_CAUTIONS, normalizeMineruUrl } from './src/config.js';
+import { embeddingModel, mineruUrl, MODEL_RELIABILITY_CAUTIONS, normalizeMineruUrl } from './src/config.js';
 
 const ROOT = process.cwd();
 const WEB_DIR = path.join(ROOT, 'aita', 'web');
@@ -306,7 +310,6 @@ app.post(
         ? req.body.folder_id
         : null;
     const explicitOfficial = req.body?.official === 'true' || req.body?.official === true;
-    const explicitNonOfficial = req.body?.official === 'false' || req.body?.official === false;
     const personal = req.body?.personal === 'true' || req.body?.personal === true;
     const kind: 'pdf' | 'note' | 'personal' | 'text' =
       suffix === '.pdf' ? 'pdf' : personal ? 'personal' : originalId ? 'note' : 'text';
@@ -315,9 +318,9 @@ app.post(
       throw httpError(422, '解析 ZIP 要搭配原始 PDF，筆記來源只適用於文字檔。');
     }
 
-    const official =
-      (kind === 'pdf' || kind === 'text') &&
-      (explicitOfficial || (!explicitNonOfficial && Boolean(folderId && isFolderOfficial(folderId))));
+    // Only an explicit choice is stored on the document; folder inheritance is resolved
+    // at read time by isDocumentOfficial(), so unmarking or leaving the folder takes effect.
+    const official = (kind === 'pdf' || kind === 'text') && explicitOfficial;
 
     const data = getUploadBytes(file);
     const parsedBundle = bundle ? getUploadBytes(bundle) : null;
@@ -619,21 +622,33 @@ app.patch('/api/documents/:key/info', (req, res) => {
   res.json({ id: key, name: doc.name, official: isDocumentOfficial(doc, existing) });
 });
 
+function detachOverviewNote(noteId: string): void {
+  for (const plan of store.coursePlans.values()) {
+    if (plan.overview_note_id !== noteId) continue;
+    plan.overview_note_id = null;
+    plan.overview_document_id = null;
+  }
+}
+
 app.delete('/api/documents/:key', (req, res) => {
   const key = String(req.params.key);
   const doc = store.documents.get(key);
   if (!doc || !doc.active) throw httpError(404, '找不到資料。');
   doc.active = false;
 
+  // Parsed companion sources uploaded for this material go with it, so they stop answering questions.
+  // Personal notes that merely link to it are the user's own writing and are kept.
+  const personalNoteDocs = new Set([...store.personalNotes.values()].map((note) => note.document_id));
+  for (const companion of store.documents.values()) {
+    if (companion.active && companion.kind === 'note' && companion.original_id === key && !personalNoteDocs.has(companion.id)) {
+      companion.active = false;
+    }
+  }
+
   for (const [noteKey, note] of store.personalNotes.entries()) {
     if (note.document_id !== key) continue;
     store.personalNotes.delete(noteKey);
-    for (const plan of store.coursePlans.values()) {
-      if (plan.overview_note_id === noteKey) {
-        plan.overview_note_id = null;
-        plan.overview_document_id = null;
-      }
-    }
+    detachOverviewNote(noteKey);
   }
   for (const plan of store.coursePlans.values()) {
     if (plan.overview_document_id === key) {
@@ -734,11 +749,7 @@ app.delete('/api/notes/:key', (req, res) => {
   const doc = store.documents.get(note.document_id);
   if (doc) doc.active = false;
   store.personalNotes.delete(key);
-  for (const plan of store.coursePlans.values()) {
-    if (plan.overview_note_id !== key) continue;
-    plan.overview_note_id = null;
-    plan.overview_document_id = null;
-  }
+  detachOverviewNote(key);
   pruneInactiveDocuments();
   if (pruneOrphanVectors() > 0) scheduleVectorCacheSave();
   schedulePersist();
@@ -1045,15 +1056,6 @@ function loadTurns(conversationId: string): Array<Record<string, unknown>> {
     }));
 }
 
-// AI CUP work stages recorded on each turn for the conversation log.
-const STAGE_LABELS: Record<string, string> = {
-  task: '任務理解', data: '資料處理', modeling: '模型建立', submission: '結果提交', review: '檢討改進',
-};
-
-function parseStage(raw: unknown): string | null {
-  return typeof raw === 'string' && Object.hasOwn(STAGE_LABELS, raw) ? raw : null;
-}
-
 function parseHintTier(raw: unknown): 1 | 2 | 3 {
   if (typeof raw === 'number' && Number.isFinite(raw)) {
     const tier = Math.trunc(raw);
@@ -1112,7 +1114,6 @@ app.post('/api/ask', async (req, res, next) => {
   try {
     const body = (req.body || {}) as Record<string, unknown>;
     const askedAt = new Date().toISOString();
-    const stage = parseStage(body.stage);
     const rawQuestion = typeof body.question === 'string' ? body.question : '';
     const q = rawQuestion.trim();
     if (!q || Buffer.byteLength(q, 'utf-8') > 1450) {
@@ -1241,6 +1242,15 @@ app.post('/api/ask', async (req, res, next) => {
       const start = performance.now();
       const query = quizContext ? `${quizContext.searchText}\n${effectiveQuestion}` : searchQuery(effectiveQuestion, history);
       const preferOfficial = policyQuestion(quizContext ? effectiveQuestion : query);
+      // Rules, deadlines and grading come only from official sources when any are in scope,
+      // so a personal note with a wrong date cannot answer. An explicit material selection is kept.
+      if (preferOfficial && !scope) {
+        const officialRows = rows.filter((r) => r.official);
+        if (officialRows.length) {
+          rows = officialRows;
+          if (chosen && !chosen.official) chosen = null;
+        }
+      }
 
       const quote = scope && rows.length ? scope.quote : '';
       const retrievalQuery = quote ? `${quote}\n${query}` : query;
@@ -1280,7 +1290,6 @@ app.post('/api/ask', async (req, res, next) => {
       const result: Record<string, unknown> = {
         turn_id: turnId,
         created_at: askedAt,
-        stage,
         model: reply.model,
         citations: reply.citations,
         prompt_tokens: reply.prompt_tokens,
@@ -1347,6 +1356,32 @@ app.post('/api/ask', async (req, res, next) => {
         result,
       });
       schedulePersist();
+      // The append-only turn log is separate from the store, so deleting or importing
+      // conversations never changes it. A failed append must not lose the answer itself.
+      try {
+        const check = reply.output_check;
+        appendTurnLog({
+          conversation_id: key,
+          turn_id: turnId,
+          created_at: askedAt,
+          mode,
+          hint_tier: isGuidedMode ? (result.hint_tier as number) : null,
+          root_turn_id: isGuidedMode ? (result.root_turn_id as number) : null,
+          status: reply.status,
+          provider: prefs.provider,
+          model: reply.model,
+          question: q,
+          answer: reply.answer,
+          retrieval_ids: hits.map((h) => h.id),
+          citations: reply.citations.map((c) => ({ label: c.label, document_id: c.document_id, page: c.page })),
+          output_check: check
+            ? { passed: check.passed, retries_used: check.retries_used, sanitized: check.sanitized, violations: [...check.violations] }
+            : null,
+          blocked: Boolean(check && (!check.passed || check.retries_used > 0 || check.sanitized)),
+        });
+      } catch (logErr) {
+        console.error('[turn-log] Failed to append the conversation log:', logErr);
+      }
 
       res.json({
         ...result,
@@ -1360,6 +1395,18 @@ app.post('/api/ask', async (req, res, next) => {
   } catch (err) {
     next(err);
   }
+});
+
+// Append-only turn log: read-only download and chain verification. No route edits or deletes it.
+app.get('/api/turn-log', (_req, res) => {
+  const file = turnLogPath();
+  res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+  res.setHeader('Content-Disposition', 'attachment; filename="turn-log.jsonl"');
+  res.send(fs.existsSync(file) ? fs.readFileSync(file) : '');
+});
+
+app.get('/api/turn-log/verify', (_req, res) => {
+  res.json(verifyTurnLog());
 });
 
 // Records import / export
@@ -1395,7 +1442,7 @@ app.post('/api/records/import', upload.single('file'), (req, res) => {
       if (payload.schema !== 'aita-records-v1') throw new Error();
       if (!Array.isArray(payload.conversations) || !Array.isArray(payload.records)) throw new Error();
 
-      type ImportedTurn = { question: string; answer: string; created_at?: unknown; stage?: unknown; course_id?: unknown; citations?: unknown; archived_citations?: unknown };
+      type ImportedTurn = { question: string; answer: string; created_at?: unknown; course_id?: unknown; citations?: unknown; archived_citations?: unknown };
       type ImportedChat = { title: string; turns: ImportedTurn[] };
       const conversations = payload.conversations as ImportedChat[];
       const records = payload.records as Array<Pick<RecordEntry, 'name' | 'content'>>;
@@ -1420,7 +1467,6 @@ app.post('/api/records/import', upload.single('file'), (req, res) => {
             metadata.course_id = t.course_id;
           }
           if (typeof t.created_at === 'string' && !Number.isNaN(Date.parse(t.created_at))) metadata.created_at = t.created_at;
-          if (parseStage(t.stage)) metadata.stage = t.stage;
           const archived = t.citations || t.archived_citations;
           if (Array.isArray(archived)) metadata.archived_citations = archived;
           store.turns.push({
@@ -1525,20 +1571,39 @@ app.post('/api/records/export', (req, res) => {
   });
 
   if (format === 'md') {
+    // Local wall-clock time with its UTC offset, e.g. "2026-12-20 03:25:05 (UTC+08:00)".
+    const exportTime = (value: unknown): string => {
+      const date = new Date(String(value ?? ''));
+      if (!value || Number.isNaN(date.getTime())) return '未記錄';
+      const pad = (n: number) => String(Math.abs(n)).padStart(2, '0');
+      const offset = -date.getTimezoneOffset();
+      const zone = `UTC${offset < 0 ? '-' : '+'}${pad(Math.trunc(offset / 60))}:${pad(offset % 60)}`;
+      return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} `
+        + `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())} (${zone})`;
+    };
     const parts = ['# AITA 互動紀錄'];
     for (const chat of chats) {
       parts.push(`## ${chat.title}`);
       for (const turn of chat.turns) {
-        const stageLabel = STAGE_LABELS[parseStage(turn.stage) ?? ''] || '未標記';
-        parts.push(`- 時間：${String(turn.created_at || '未記錄')}\n- 階段：${stageLabel}`);
+        parts.push(`- 時間：${exportTime(turn.created_at)}`);
         parts.push(`### 學生\n${String(turn.question || '')}`);
         parts.push(`### 助教\n${String(turn.answer || '')}`);
         const cits = (turn.citations || turn.archived_citations || []) as Array<Record<string, unknown>>;
+        const sourceLines: string[] = [];
         for (const c of cits) {
-          if (c && typeof c === 'object') {
-            parts.push(`- ${String(c.source_name || '')} · PDF 第 ${c.page || '待核'} 頁`);
-          }
+          if (!c || typeof c !== 'object') continue;
+          // Same wording as the chat's source chips: only verified PDF pages get a page number.
+          const page = Number.isInteger(c.page) && (c.page as number) > 0 ? c.page as number : null;
+          const related = (Array.isArray(c.related_pages) ? c.related_pages : [])
+            .filter((n): n is number => Number.isInteger(n) && n > 0 && n !== page);
+          const where = [
+            page ? `PDF 第 ${page} 頁` : '教材段落',
+            ...(c.section ? [String(c.section)] : []),
+            ...(related.length ? [`筆記標示原 PDF 第 ${related.join('、')} 頁`] : []),
+          ];
+          sourceLines.push(`- ${c.label ? `${String(c.label)} · ` : ''}${String(c.source_name || c.document_name || '')} · ${where.join(' · ')}`);
         }
+        if (sourceLines.length) parts.push(`### 來源\n${sourceLines.join('\n')}`);
       }
     }
     for (const r of notes) {
@@ -1581,19 +1646,8 @@ function collectSubtreeMaterials(
   folderId: string,
   docsByFolder: Map<string, Array<{ id: string; name: string; kind: string }>>
 ) {
-  const folderIds = new Set<string>([folderId]);
-  let changed = true;
-  while (changed) {
-    changed = false;
-    for (const f of store.folders.values()) {
-      if (f.parent_id && folderIds.has(f.parent_id) && !folderIds.has(f.id)) {
-        folderIds.add(f.id);
-        changed = true;
-      }
-    }
-  }
   const list: Array<{ id: string; name: string; kind: string }> = [];
-  for (const fId of folderIds) {
+  for (const fId of folderSubtree([folderId])) {
     const items = docsByFolder.get(fId);
     if (items) list.push(...items);
   }
@@ -1638,10 +1692,20 @@ function enrichCoursePlan(plan: CoursePlanRecord | undefined, fallbackIndex = 0)
   const totalMaterialsCount = plan.root_folder_id
     ? collectSubtreeMaterials(plan.root_folder_id, docsByFolder).length
     : 0;
+  const timeline = resolveCourseTimeline(plan, store.calendarSettings.semester_start_date);
   return {
     ...plan,
     workspace_type: workspaceType,
     schedule,
+    schedule_info: {
+      anchor: timeline.anchor,
+      anchor_source: timeline.anchor_source,
+      suggested_start: timeline.suggested_start,
+    },
+    exams: plan.exams.map((exam, i) => {
+      const { kind, resolved_date, resolved_from, linked_week } = timeline.milestones[i];
+      return { ...exam, kind, resolved_date, resolved_from, linked_week };
+    }),
     stages,
     total_materials_count: totalMaterialsCount,
     weeks: plan.weeks.map((w) => {
@@ -1655,6 +1719,7 @@ function enrichCoursePlan(plan: CoursePlanRecord | undefined, fallbackIndex = 0)
         material_count: materials.length,
         materials,
         has_gap: requiresMaterial && materials.length === 0,
+        dates: timeline.week_dates.get(w.week_number) || [],
       };
     }),
   };
@@ -1676,6 +1741,25 @@ function requiredCoursePlan(id: unknown): CoursePlanRecord {
 }
 
 const updatingCourses = new Set<string>();
+
+// Runs a course change, refusing a second one while it is still saving.
+function lockedCourseRoute(busyMessage: string, run: (courseId: string, req: Request, res: Response) => Promise<void>) {
+  return async (req: Request, res: Response, next: NextFunction) => {
+    const courseId = String(req.params.id || '').trim();
+    if (updatingCourses.has(courseId)) {
+      next(httpError(409, busyMessage));
+      return;
+    }
+    updatingCourses.add(courseId);
+    try {
+      await run(courseId, req, res);
+    } catch (err) {
+      next(err);
+    } finally {
+      updatingCourses.delete(courseId);
+    }
+  };
+}
 
 app.get('/api/syllabus/plan', (req, res) => {
   const courses = [...store.coursePlans.values()].map((plan) => ({
@@ -1850,25 +1934,13 @@ app.post('/api/courses', async (req, res, next) => {
   }
 });
 
-app.put('/api/courses/:id', async (req, res, next) => {
-  const courseId = String(req.params.id || '').trim();
-  if (updatingCourses.has(courseId)) {
-    next(httpError(409, '正在更新這門課程，請稍候再試。'));
-    return;
-  }
-  updatingCourses.add(courseId);
-  try {
-    const outcome = await updateFullCourse(courseId, (req.body || {}) as Record<string, unknown>);
-    res.json({
-      ...outcome,
-      plan: enrichCoursePlan(outcome.plan),
-    });
-  } catch (err) {
-    next(err);
-  } finally {
-    updatingCourses.delete(courseId);
-  }
-});
+app.put('/api/courses/:id', lockedCourseRoute('正在更新這門課程，請稍候再試。', async (courseId, req, res) => {
+  const outcome = await updateFullCourse(courseId, (req.body || {}) as Record<string, unknown>);
+  res.json({
+    ...outcome,
+    plan: enrichCoursePlan(outcome.plan),
+  });
+}));
 
 app.delete('/api/courses/:id', (req, res, next) => {
   const courseId = String(req.params.id || '').trim();
@@ -1877,8 +1949,19 @@ app.delete('/api/courses/:id', (req, res, next) => {
     return;
   }
   try {
-    const outcome = deleteCoursePlan(courseId);
+    // ?with_content=1 also removes the course's folders, materials, notes, conversations and quiz
+    // history (after a backup); without it only the plan is removed and every file is kept.
+    const withContent = req.query.with_content === '1' || req.query.with_content === 'true';
+    const outcome = withContent ? deleteCourseWithContent(courseId) : deleteCoursePlan(courseId);
     res.json(outcome);
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get('/api/courses/:id/delete-preview', (req, res, next) => {
+  try {
+    res.json(previewCourseContentDelete(String(req.params.id || '').trim()));
   } catch (err) {
     next(err);
   }
@@ -1924,68 +2007,39 @@ app.delete('/api/calendar/events/:id', (req, res, next) => {
   }
 });
 
-app.post('/api/courses/:id/milestones', async (req, res, next) => {
-  const courseId = String(req.params.id || '').trim();
-  if (updatingCourses.has(courseId)) {
-    next(httpError(409, '正在更新這門課程或專案，請稍候再試。'));
-    return;
-  }
-  updatingCourses.add(courseId);
-  try {
-    const outcome = await addCourseMilestone(courseId, (req.body || {}) as Record<string, unknown>);
-    res.status(201).json({
-      milestone: outcome.milestone,
-      plan: enrichCoursePlan(outcome.plan),
-    });
-  } catch (err) {
-    next(err);
-  } finally {
-    updatingCourses.delete(courseId);
-  }
-});
+app.post('/api/courses/:id/milestones', lockedCourseRoute('正在更新這門課程或專案，請稍候再試。', async (courseId, req, res) => {
+  const outcome = await addCourseMilestone(courseId, (req.body || {}) as Record<string, unknown>);
+  res.status(201).json({
+    milestone: outcome.milestone,
+    plan: enrichCoursePlan(outcome.plan),
+  });
+}));
 
-app.patch('/api/courses/:id/milestones/:index', async (req, res, next) => {
-  const courseId = String(req.params.id || '').trim();
-  if (updatingCourses.has(courseId)) {
-    next(httpError(409, '正在更新這門課程或專案，請稍候再試。'));
-    return;
-  }
-  updatingCourses.add(courseId);
-  try {
-    const examIndex = Number(req.params.index);
-    const body = (req.body || {}) as Record<string, unknown>;
-    const outcome = await updateCourseMilestoneNotes(courseId, examIndex, body.notes ?? '');
-    res.json({
-      milestone: outcome.milestone,
-      plan: enrichCoursePlan(outcome.plan),
-    });
-  } catch (err) {
-    next(err);
-  } finally {
-    updatingCourses.delete(courseId);
-  }
-});
+app.patch('/api/courses/:id/milestones/:index', lockedCourseRoute('正在更新這門課程或專案，請稍候再試。', async (courseId, req, res) => {
+  const examIndex = Number(req.params.index);
+  const body = (req.body || {}) as Record<string, unknown>;
+  const outcome = await updateCourseMilestoneNotes(courseId, examIndex, body.notes ?? '');
+  res.json({
+    milestone: outcome.milestone,
+    plan: enrichCoursePlan(outcome.plan),
+  });
+}));
 
-app.post('/api/courses/:id/overview', async (req, res, next) => {
-  const courseId = String(req.params.id || '').trim();
-  if (updatingCourses.has(courseId)) {
-    next(httpError(409, '正在更新這門課程或專案，請稍候再試。'));
-    return;
-  }
-  updatingCourses.add(courseId);
-  try {
-    const outcome = await ensureCourseOverviewNote(courseId);
-    res.status(outcome.created ? 201 : 200).json({
-      note_id: outcome.note_id,
-      document_id: outcome.document_id,
-      created: outcome.created,
-      plan: enrichCoursePlan(outcome.plan),
-    });
-  } catch (err) {
-    next(err);
-  } finally {
-    updatingCourses.delete(courseId);
-  }
+app.post('/api/courses/:id/overview', lockedCourseRoute('正在更新這門課程或專案，請稍候再試。', async (courseId, _req, res) => {
+  const outcome = await ensureCourseOverviewNote(courseId);
+  res.status(outcome.created ? 201 : 200).json({
+    note_id: outcome.note_id,
+    document_id: outcome.document_id,
+    created: outcome.created,
+    plan: enrichCoursePlan(outcome.plan),
+  });
+}));
+
+app.post('/api/schedule/extract-milestones', (req, res) => {
+  const text = typeof req.body?.text === 'string' ? req.body.text : '';
+  if (!text.trim()) throw httpError(422, '請先貼上時程文字。');
+  if (text.length > 20_000) throw httpError(422, '時程文字過長，請分段貼上。');
+  res.json({ milestones: extractMilestonesFromText(text, todayIsoDate()) });
 });
 
 app.post('/api/schedule/plan', async (req, res, next) => {

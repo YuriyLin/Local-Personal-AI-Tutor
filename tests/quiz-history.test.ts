@@ -22,8 +22,6 @@ try {
   const review = history.questionSummary(first.id, q.id)!;
   assert.match(review.text, /Wrong B: b\nKey A: a\nP\.2/);
   assert.ok(Buffer.byteLength(review.text) <= 120);
-  assert.equal(history.courseWeekSummary('course', new Map([['doc', 2]])), 'W2:1 Concept');
-  assert.equal(history.courseWeekSummary('another-course', new Map([['doc', 2]])), '');
   assert.equal(history.activeWeaknesses('doc', 3)[0].error_count, 1);
   assert.equal(history.activeWeaknesses('other', 3).length, 0);
   const weakId = history.activeWeaknesses('doc', 3)[0].id;
@@ -62,14 +60,7 @@ try {
     const id = history.registerQuiz(courseId, docId, docId, [item]);
     return history.submitQuiz(id, [correct ? 0 : 1]);
   };
-  addFor('course-cjk', 'd1', 'A123456');
-  addFor('course-cjk', 'd1', 'A123456');
-  addFor('course-cjk', 'd2', 'B');
   addFor('course-cjk', 'd3', '正規化');
-  const weekSummary = history.courseWeekSummary('course-cjk', new Map([['d1', 1], ['d2', 2], ['d3', 3]]));
-  assert.ok(Buffer.byteLength(weekSummary) <= 30);
-  assert.equal(weekSummary, weekSummary.trimEnd());
-  assert.doesNotMatch(weekSummary, /W3:1\s*$/);
   assert.equal(history.weaknessSummary('d3', 3, 2), '');
 
   // questionSummary keeps compact text <= 120 bytes while preserving full concept + stem tail in searchText

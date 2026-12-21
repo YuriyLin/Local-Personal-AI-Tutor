@@ -4,14 +4,13 @@ import fs from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
   GUIDED_EXAMPLES,
   detectGuidedDomain,
   formatGuidedExampleForPrompt,
   selectGuidedExamples,
-  type HintTier,
 } from '../src/guidedExamples.js';
 import {
   buildCorrectionMessage,
@@ -39,6 +38,22 @@ function makeEvidence(text: string, overrides: Partial<EvidenceRow> = {}): Evide
     source_name: 'aicup-guide.md',
     ...overrides,
   };
+}
+
+const tutorReply = (answer: string, usage: Record<string, number> = {}) => ({
+  message: { content: JSON.stringify({ supported: true, answer, citations: ['S1'] }) },
+  ...usage,
+});
+
+// Answers each /api/chat request with the next response; the last one repeats. Returns the request bodies.
+function mockChat(t: TestContext, ...responses: object[]) {
+  const calls: Array<{ messages: Array<{ role: string; content: string }> }> = [];
+  t.mock.method(globalThis, 'fetch', async (url: unknown, init?: RequestInit) => {
+    if (!String(url).includes('/api/chat')) return Response.json({});
+    calls.push(JSON.parse(String(init?.body || '{}')));
+    return Response.json(responses[Math.min(calls.length, responses.length) - 1]);
+  });
+  return calls;
 }
 
 // ============================================================================
@@ -176,38 +191,9 @@ test('generateAnswer runs Output Check corrective retry under 4096 budget and su
   const hit = makeEvidence(
     'AI CUP 2026 solar panel 資料集有 29,553 個標註，hotspot 僅出現在 IR 影像，需用 train_groups.csv 分組切分與 ir norm 灰階轉換。'.repeat(18)
   );
-  const chatCalls: Array<{ messages: Array<{ role: string; content: string }> }> = [];
-  t.mock.method(globalThis, 'fetch', async (url: unknown, init?: RequestInit) => {
-    if (String(url).includes('/api/chat')) {
-      const payload = JSON.parse(String(init?.body || '{}')) as { messages: Array<{ role: string; content: string }> };
-      chatCalls.push(payload);
-      if (chatCalls.length === 1) {
-        return Response.json({
-          message: {
-            content: JSON.stringify({
-              supported: true,
-              answer: `參考如下 [S1]：\n${FENCE}python\nmodel.fit(X, y)\n${FENCE}`,
-              citations: ['S1'],
-            }),
-          },
-          prompt_eval_count: 100,
-          eval_count: 30,
-        });
-      }
-      return Response.json({
-        message: {
-          content: JSON.stringify({
-            supported: true,
-            answer: '先確認 `hotspot` 在 IR 驗證集的分佈，並檢查是否依 `train_groups.csv` 分組切分 [S1]。',
-            citations: ['S1'],
-          }),
-        },
-        prompt_eval_count: 90,
-        eval_count: 28,
-      });
-    }
-    return Response.json({});
-  });
+  const chatCalls = mockChat(t,
+    tutorReply(`參考如下 [S1]：\n${FENCE}python\nmodel.fit(X, y)\n${FENCE}`, { prompt_eval_count: 100, eval_count: 30 }),
+    tutorReply('先確認 `hotspot` 在 IR 驗證集的分佈，並檢查是否依 `train_groups.csv` 分組切分 [S1]。', { prompt_eval_count: 90, eval_count: 28 }));
 
   const reply = await generateAnswer({
     question: '我的 solar_panel 與 hotspot 驗證分數落差很大怎麼排查？',
@@ -234,19 +220,7 @@ test('generateAnswer runs Output Check corrective retry under 4096 budget and su
 
 test('generateAnswer exhausts 2 retries and deterministically sanitizes without losing citations', async (t) => {
   const hit = makeEvidence('使用 ir norm 進行熱影像灰階前處理，並檢查 solar panel 標註規則。');
-  let calls = 0;
-  const badJson = JSON.stringify({
-    supported: true,
-    answer: `檢查 ir norm [S1]：\n${FENCE}python\nimport cv2\ndef ir_norm(img):\n    return cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)\n${FENCE}`,
-    citations: ['S1'],
-  });
-  t.mock.method(globalThis, 'fetch', async (url: unknown) => {
-    if (String(url).includes('/api/chat')) {
-      calls += 1;
-      return Response.json({ message: { content: badJson } });
-    }
-    return Response.json({});
-  });
+  const calls = mockChat(t, tutorReply(`檢查 ir norm [S1]：\n${FENCE}python\nimport cv2\ndef ir_norm(img):\n    return cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)\n${FENCE}`));
 
   const reply = await generateAnswer({
     question: 'ir_norm 該怎麼處理？',
@@ -260,7 +234,7 @@ test('generateAnswer exhausts 2 retries and deterministically sanitizes without 
   });
 
   assert.equal(reply.status, 'answered');
-  assert.equal(calls, 3);
+  assert.equal(calls.length, 3);
   assert.equal(reply.output_check?.passed, false);
   assert.equal(reply.output_check?.retries_used, 2);
   assert.equal(reply.output_check?.sanitized, true);
@@ -270,25 +244,9 @@ test('generateAnswer exhausts 2 retries and deterministically sanitizes without 
 
 test('generateAnswer falls back to sanitizing prior valid draft when retry returns invalid JSON', async (t) => {
   const hit = makeEvidence('Use train_groups.csv for GroupKFold splitting.');
-  let calls = 0;
-  t.mock.method(globalThis, 'fetch', async (url: unknown) => {
-    if (String(url).includes('/api/chat')) {
-      calls += 1;
-      if (calls === 1) {
-        return Response.json({
-          message: {
-            content: JSON.stringify({
-              supported: true,
-              answer: `Check group splitting [S1]:\n${FENCE}python\nfor tr, va in gkf.split(df):\n    pass\n${FENCE}`,
-              citations: ['S1'],
-            }),
-          },
-        });
-      }
-      return Response.json({ message: { content: 'not valid json {{{' } });
-    }
-    return Response.json({});
-  });
+  mockChat(t,
+    tutorReply(`Check group splitting [S1]:\n${FENCE}python\nfor tr, va in gkf.split(df):\n    pass\n${FENCE}`),
+    { message: { content: 'not valid json {{{' } });
 
   const reply = await generateAnswer({
     question: 'How do I split with train_groups.csv?',
@@ -310,33 +268,9 @@ test('diagnostic queries asking for full code with evidence bypass static refusa
   const hit = makeEvidence(
     'AI CUP 2026 資料集中 hotspot 僅存在於 IR 影像且樣本數遠少於 solar panel，需注意跨場域落差與 train_groups.csv 分組切分。'
   );
-  let calls = 0;
-  t.mock.method(globalThis, 'fetch', async (url: unknown) => {
-    if (String(url).includes('/api/chat')) {
-      calls += 1;
-      if (calls === 1) {
-        return Response.json({
-          message: {
-            content: JSON.stringify({
-              supported: true,
-              answer: `請照下面完整程式碼修改 [S1]：\n${FENCE}python\nimport torch\ndef train():\n    return 1\n${FENCE}`,
-              citations: ['S1'],
-            }),
-          },
-        });
-      }
-      return Response.json({
-        message: {
-          content: JSON.stringify({
-            supported: true,
-            answer: '建議先檢查 IR 影像中 `hotspot` 的樣本比例與跨場域分佈差異 [S1]。',
-            citations: ['S1'],
-          }),
-        },
-      });
-    }
-    return Response.json({});
-  });
+  const calls = mockChat(t,
+    tutorReply(`請照下面完整程式碼修改 [S1]：\n${FENCE}python\nimport torch\ndef train():\n    return 1\n${FENCE}`),
+    tutorReply('建議先檢查 IR 影像中 `hotspot` 的樣本比例與跨場域分佈差異 [S1]。'));
 
   const reply = await generateAnswer({
     question: '我的 hotspot recall 很低，請直接給我修改後的完整訓練程式碼',
@@ -351,7 +285,7 @@ test('diagnostic queries asking for full code with evidence bypass static refusa
   });
 
   assert.equal(reply.status, 'answered');
-  assert.equal(calls, 2);
+  assert.equal(calls.length, 2);
   assert.equal(reply.output_check?.passed, true);
   assert.equal(reply.output_check?.retries_used, 1);
   assert.match(reply.answer, /hotspot/);
@@ -370,38 +304,14 @@ test('diagnostic queries asking for full code with evidence bypass static refusa
   });
   assert.equal(pureRefusal.status, 'answered');
   assert.equal(pureRefusal.citations.length, 0);
-  assert.equal(calls, 2);
+  assert.equal(calls.length, 2);
 });
 
 test('generateAnswer Tier 3 retries once to obtain a concise code skeleton when initial output has prose only', async (t) => {
   const hit = makeEvidence('yolo2dets.py converts predictions to detections.json with per-class threshold and modality filter.');
-  let calls = 0;
-  t.mock.method(globalThis, 'fetch', async (url: unknown) => {
-    if (String(url).includes('/api/chat')) {
-      calls += 1;
-      if (calls === 1) {
-        return Response.json({
-          message: {
-            content: JSON.stringify({
-              supported: true,
-              answer: '請先過濾低信心分數並套用模態規則 [S1]。',
-              citations: ['S1'],
-            }),
-          },
-        });
-      }
-      return Response.json({
-        message: {
-          content: JSON.stringify({
-            supported: true,
-            answer: `可用下列核心過濾骨架 [S1]：\n${FENCE}python\nallowed = {"solar_panel", "hotspot"} if mod == "IR" else {"solar_panel", "crack"}\nkept = [d for d in dets if d["label"] in allowed and d["conf"] >= th]\n# ... remove overlapping solar_panel when IoU >= 0.5\n${FENCE}`,
-            citations: ['S1'],
-          }),
-        },
-      });
-    }
-    return Response.json({});
-  });
+  const calls = mockChat(t,
+    tutorReply('請先過濾低信心分數並套用模態規則 [S1]。'),
+    tutorReply(`可用下列核心過濾骨架 [S1]：\n${FENCE}python\nallowed = {"solar_panel", "hotspot"} if mod == "IR" else {"solar_panel", "crack"}\nkept = [d for d in dets if d["label"] in allowed and d["conf"] >= th]\n# ... remove overlapping solar_panel when IoU >= 0.5\n${FENCE}`));
 
   const reply = await generateAnswer({
     question: '後處理的 yolo2dets.py 大概要怎麼寫',
@@ -416,7 +326,7 @@ test('generateAnswer Tier 3 retries once to obtain a concise code skeleton when 
     courseTitle: 'AI CUP 2026',
   });
 
-  assert.equal(calls, 2);
+  assert.equal(calls.length, 2);
   assert.equal(reply.status, 'answered');
   assert.equal(reply.hint_tier, 3);
   assert.match(reply.answer, /```python/);
@@ -426,14 +336,7 @@ test('generateAnswer Tier 3 retries once to obtain a concise code skeleton when 
 test('concept and ask modes bypass tiered hints and output check completely', async (t) => {
   const hit = makeEvidence('Gradient descent updates parameters iteratively.');
   const longCode = `說明 [S1]：\n${FENCE}python\n${Array.from({ length: 12 }, (_, i) => `step_${i} = w - lr * g`).join('\n')}\n${FENCE}`;
-  t.mock.method(globalThis, 'fetch', async (url: unknown) => {
-    if (String(url).includes('/api/chat')) {
-      return Response.json({
-        message: { content: JSON.stringify({ supported: true, answer: longCode, citations: ['S1'] }) },
-      });
-    }
-    return Response.json({});
-  });
+  mockChat(t, tutorReply(longCode));
 
   for (const mode of ['concept', 'ask'] as const) {
     const reply = await generateAnswer({
@@ -697,22 +600,56 @@ test('server POST /api/ask persists Tier 1 -> 2 -> 3 escalation chain and restor
     assert.equal(turns.length, 4);
     assert.deepEqual(turns.map((x) => x.hint_tier), [1, 2, 3, 3]);
     assert.ok(turns.every((x) => x.root_turn_id === t1.turn_id && x.output_check != null));
-    assert.ok(turns.every((x) => !Number.isNaN(Date.parse(String(x.created_at))) && x.stage === null));
+    assert.ok(turns.every((x) => !Number.isNaN(Date.parse(String(x.created_at))) && x.stage === undefined));
 
-    // Stage is validated and saved with the time, and the Markdown export carries both
-    const stagedRes = await fetch(`${baseUrl}/api/ask`, {
+    // Concept replies record their time, and the Markdown export preserves it
+    const conceptRes = await fetch(`${baseUrl}/api/ask`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ question: '驗證集要怎麼切？', mode: 'concept', course_id: 'course-aicup', stage: 'data' }),
+      body: JSON.stringify({ question: '驗證集要怎麼切？', mode: 'concept', course_id: 'course-aicup' }),
     });
-    const staged = (await stagedRes.json()) as Record<string, unknown>;
-    assert.equal(staged.stage, 'data');
+    const concept = (await conceptRes.json()) as Record<string, unknown>;
+    assert.equal(concept.stage, undefined);
     const exported = await fetch(`${baseUrl}/api/records/export`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ conversations: [staged.conversation_id], format: 'md' }),
+      body: JSON.stringify({ conversations: [concept.conversation_id], format: 'md' }),
     });
-    assert.ok((await exported.text()).includes(`- 時間：${staged.created_at}\n- 階段：資料處理`));
+    const shown = (await exported.text()).match(/- 時間：(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d) \(UTC([+-]\d\d:\d\d)\)/);
+    assert.ok(shown, 'Markdown export shows a readable local time with its UTC offset');
+    const createdMs = Date.parse(String(concept.created_at));
+    assert.equal(Date.parse(`${shown[1]}T${shown[2]}${shown[3]}`), createdMs - (createdMs % 1000));
+
+    // Every turn is also appended to the hash-chained log, which deleting or importing
+    // conversations in the workspace does not change.
+    const readLog = () => fs.readFileSync(path.join(dataDir, 'turn-log.jsonl'), 'utf8').trimEnd().split('\n').map((l) => JSON.parse(l));
+    const logged = readLog();
+    assert.equal(logged.length, 5);
+    assert.deepEqual(logged.map((e) => e.hint_tier), [1, 2, 3, 3, null]);
+    assert.deepEqual(logged.map((e) => e.turn_id), [t1.turn_id, t2.turn_id, t3.turn_id, t4.turn_id, concept.turn_id]);
+    assert.equal(logged[4].stage, undefined);
+    assert.equal(logged[4].mode, 'concept');
+    assert.equal(logged[0].question, 'hotspot 驗證分數與測試落差很大怎麼排查？');
+    assert.equal(logged[0].blocked, false);
+    assert.ok(logged[0].retrieval_ids.length > 0);
+
+    const deleted = await fetch(`${baseUrl}/api/records/delete`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ conversations: [t1.conversation_id, concept.conversation_id] }),
+    });
+    assert.equal(deleted.status, 200);
+    const form = new FormData();
+    form.append('file', new Blob([JSON.stringify({ schema: 'aita-records-v1', records: [], conversations: [{ title: 'imported', turns: [{ question: 'x', answer: 'y', created_at: '2026-11-20T00:00:00.000Z' }] }] })], { type: 'application/json' }), 'records.json');
+    const imported = await fetch(`${baseUrl}/api/records/import`, { method: 'POST', body: form });
+    assert.equal(imported.status, 200);
+
+    assert.equal(readLog().length, 5);
+    const verified = (await (await fetch(`${baseUrl}/api/turn-log/verify`)).json()) as Record<string, unknown>;
+    assert.deepEqual(verified, { entries: 5, valid: true, first_invalid_line: null, reason: null });
+    const download = await fetch(`${baseUrl}/api/turn-log`);
+    assert.match(download.headers.get('content-disposition') || '', /turn-log\.jsonl/);
+    assert.equal((await download.text()).trimEnd().split('\n').length, 5);
   } finally {
     if (proc && proc.exitCode === null) {
       const exited = new Promise<void>((resolve) => proc!.once('exit', () => resolve()));

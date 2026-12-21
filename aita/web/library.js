@@ -915,6 +915,14 @@ async function makeThumbnail(id) {
   } finally { await task.destroy(); }
 }
 
+const CATALOG_BATCH = 12;
+let catalogDocs = [];
+let catalogRendered = 0;
+const catalogMore = $("catalog-more");
+const catalogEnd = new IntersectionObserver(entries => {
+  if (entries.some(entry => entry.isIntersecting)) showMoreMaterials();
+},{rootMargin:"400px"});
+
 const pagesLabel = pages => pages ? english() ? `${pages} pages` : `${pages} 頁` : "";
 const relatedLabel = count => english() ? `${count} related ${count === 1 ? "note" : "notes"}` : `${count} 份相關筆記`;
 const resumeLabel = page => english() ? `Continue reading · ${pageLabel(page)}` : `繼續閱讀 · ${pageLabel(page)}`;
@@ -922,7 +930,7 @@ const resumeLabel = page => english() ? `Continue reading · ${pageLabel(page)}`
 function saveCatalogPosition() {
   if (!inCatalog) return;
   catalogState = {search:$("library-search").value,kind:$("library-kind").value,
-    related:catalogState.related || "",scroll:window.scrollY};
+    related:catalogState.related || "",shown:catalogRendered || catalogState.shown || 0,scroll:window.scrollY};
   history.replaceState({catalog:catalogState},"");
 }
 
@@ -939,6 +947,8 @@ function renderLibrary() {
   $("clear-related").hidden = !related;
   const items = $("catalog-documents");
   items.replaceChildren();
+  catalogDocs = [];
+  updateCatalogMore();
   if (!state.documentsReady) {
     const loading = element("p",tr("載入教材中…"),"small");
     loading.setAttribute("role","status");
@@ -963,7 +973,35 @@ function renderLibrary() {
       items.append(element("p", tr("找不到符合條件的教材。"), "empty"));
     }
   }
-  for (const doc of docs) {
+  // A re-render keeps as many cards as were already on the page, so the scroll position stays valid.
+  const shown = Math.max(CATALOG_BATCH,catalogState.shown || 0);
+  catalogDocs = docs;
+  catalogRendered = 0;
+  appendMaterialCards(shown);
+}
+
+function updateCatalogMore() {
+  catalogEnd.disconnect();
+  const remaining = catalogDocs.length - catalogRendered;
+  catalogMore.hidden = !(catalogDocs.length && remaining > 0);
+  if (catalogMore.hidden) return;
+  $("catalog-count").textContent = english()
+    ? `Showing ${catalogRendered} of ${catalogDocs.length} materials`
+    : `已顯示 ${catalogRendered}／${catalogDocs.length} 份教材`;
+  // Observing again also fires when the end is still in view after a short batch.
+  catalogEnd.observe(catalogMore);
+}
+
+function showMoreMaterials() {
+  const next = catalogRendered;
+  appendMaterialCards(CATALOG_BATCH);
+  return $("catalog-documents").children[next];
+}
+
+function appendMaterialCards(count) {
+  const items = $("catalog-documents");
+  const batch = catalogDocs.slice(catalogRendered,catalogRendered + count);
+  for (const doc of batch) {
     const card = element("article",undefined,"catalog-card");
     const url = `/?document=${encodeURIComponent(doc.id)}`;
     const cover = element("a",undefined,"catalog-cover");
@@ -993,28 +1031,31 @@ function renderLibrary() {
     title.href = url;
     title.addEventListener("click",saveCatalogPosition);
     name.append(title);
-    const summary = element("p",doc.summary || tr("尚未填寫概述"),"catalog-summary");
     const actions = element("div",undefined,"catalog-actions");
     const resume = readLocal(`aita-reading:${doc.id}`,null);
     const open = element("a",doc.kind === "pdf" && resume?.page ? resumeLabel(resume.page) : tr("開啟教材"),"button-link primary");
     open.href = url;
     open.addEventListener("click",saveCatalogPosition);
-    actions.append(open,button(tr("編輯概述"),() => openDocInfo(doc)));
+    actions.append(open);
     const count = state.documents.filter(item => item.original_id === doc.id).length;
     if (count) actions.append(button(relatedLabel(count),() => {
       catalogState.related = doc.id;
       $("library-kind").value = "";
       $("library-search").value = "";
       window.scrollTo(0,0);
+      resetCatalogBatch();
       saveCatalogPosition();
       renderLibrary();
       $("clear-related").focus();
-    }));
-    content.append(meta,name,summary,actions);
+    },"catalog-related"));
+    content.append(meta,name,actions);
     card.append(cover,content);
     items.append(card);
     if (doc.kind === "pdf") thumbs.observe(cover);
   }
+  catalogRendered += batch.length;
+  catalogState.shown = catalogRendered;
+  updateCatalogMore();
 }
 
 function applyCatalogFilters() {
@@ -1022,9 +1063,16 @@ function applyCatalogFilters() {
   $("library-kind").value = catalogState.kind || "";
 }
 
-$("library-search").oninput = $("library-kind").onchange = () => { saveCatalogPosition(); renderLibrary(); };
+function resetCatalogBatch() {
+  catalogState.shown = catalogRendered = 0;
+}
+
+$("library-search").oninput = $("library-kind").onchange = () => { resetCatalogBatch(); saveCatalogPosition(); renderLibrary(); };
+// The button would be left behind the new cards, so focus moves to the first of them.
+$("catalog-load").onclick = () => showMoreMaterials()?.querySelector("h3 a")?.focus();
 $("clear-related").onclick = () => {
   catalogState.related = "";
+  resetCatalogBatch();
   saveCatalogPosition();
   renderLibrary();
   $("library-search").focus();

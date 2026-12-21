@@ -29,7 +29,10 @@ import {
   normalizeWeekdays,
   parseExplicitDate,
   pickNextCourseColor,
+  syncOverviewNote,
+  weekdaysInSource,
 } from './courses.js';
+import { alignMilestonesWithTable, mergeMilestones } from './timeline.js';
 
 const DEFAULT_CONTEXT_BUDGET = 4500;
 const LONG_LLM_TIMEOUT_MS = 90_000;
@@ -335,11 +338,6 @@ export function buildDocumentContext(
 // ============================================================
 // Feature 1: Syllabus Upload -> 3-Stage AI Initial Planning
 // ============================================================
-
-function formatTimestamp(d = new Date()): string {
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
-}
 
 function weekTypeLabel(weekType: WeekType, en: boolean): string {
   if (weekType === 'holiday') return en ? 'Holiday' : '放假';
@@ -749,11 +747,14 @@ function buildFallbackUnits(sourceText: string, en: boolean): {
 
   const units: PlannedUnitDraft[] = [];
   const usedNumbers = new Set<number>();
+  // The date column is not a topic, so it must not become the title of the week.
+  const tableItems = new Map(outline.table?.map((row) => [row.week, row.items]));
 
   if (outline.weeks.length > 0) {
     let fallbackNum = 1;
     for (const week of outline.weeks) {
-      const items = week.items.filter((item) => item.trim());
+      const listed = tableItems.get(week.number);
+      const items = (listed?.length ? listed : week.items).filter((item) => item.trim());
       if (!items.length) continue;
       let weekNum = Number.isInteger(week.number) && week.number >= 1 ? week.number : fallbackNum;
       while (usedNumbers.has(weekNum)) weekNum++;
@@ -854,7 +855,8 @@ export async function generateSyllabusPlan(params: {
   }
 
   const outline = outlineSyllabus(sourceText);
-  const hasExplicitWeeks = outline.weeks.length > 0 && !outline.inferred;
+  // A timetable that numbers its weeks "1, 2, 3" in a week column is as explicit as "Week 1".
+  const hasExplicitWeeks = outline.weeks.length > 0 && (!outline.inferred || Boolean(outline.table));
   let llmInputs: string[];
   if (sourceText.length <= SYLLABUS_SINGLE_CALL_CHARS) {
     const sampled = stratifiedSamplePages(rawSlices, SYLLABUS_SINGLE_CALL_CHARS);
@@ -888,7 +890,7 @@ export async function generateSyllabusPlan(params: {
                     'You are an academic course syllabus planner. Parse the provided syllabus text (extracted from PDF/OCR/text) into a structured JSON course plan.',
                     'Important rules:',
                     '1. Follow the ACTUAL schedule and unit count in the source syllabus. Do NOT assume 16 weeks or invent missing weeks—courses may have 4, 8, 12, 16, 18 weeks, bi-weekly sessions, or module/unit lists.',
-                    '2. Preserve explicit unit/week numbers when present; for dates or named modules assign sequential numbers starting from 1 and an appropriate label (e.g. Week 1 or Unit 1).',
+                    '2. Preserve explicit unit/week numbers when present; for dates or named modules assign sequential numbers starting from 1 and an appropriate label (e.g. Week 1 or Unit 1). When a timetable numbers its weeks, a row with a date but no week number is not a week: put it in exams with that date.',
                     '3. Classify each entry accurately with week_type: "lecture" (teaching content/slides/labs), "holiday" (no class/holiday), "exam" (pure midterm/final/quiz without lecture), or "activity" (pure peer review, presentation, or project submission without lecture). If a week mixes lecture content with a quiz or exam review, classify as "lecture".',
                     '4. Set requires_material to true ONLY for "lecture" entries, and false for "holiday", "exam", and "activity".',
                     '5. Provide 1 concise learning objective for each "lecture" entry (empty array for non-lecture entries), plus key topics and any milestone/date noted in the source.',
@@ -901,7 +903,7 @@ export async function generateSyllabusPlan(params: {
                     '你是專業的課程大綱規劃助教，請將 MinerU／文字解析後的課綱內容整理為結構化 JSON 課程規劃。',
                     '重要規則：',
                     '1. 完全依照課綱原文實際的週次、堂數或單元規則規劃，切勿假設固定 16 週，也不要憑空補造未出現的週次（不同課程可能是 6 週、8 週、12 週、16 週、18 週或以單元／日期編排）。',
-                    '2. 若原文有明確週次編號請保留；若原文以日期或主題單元編排，請依序給予 1, 2, 3... 編號與合適的 label（例如 Week 1 或 單元 1）。',
+                    '2. 若原文有明確週次編號請保留；若原文以日期或主題單元編排，請依序給予 1, 2, 3... 編號與合適的 label（例如 Week 1 或 單元 1）。若表格已有週次編號，只有日期、沒有週次的列不是新的一週，請連同日期放入 exams。',
                     '3. 精準分類每週／每單元的 week_type："lecture"（有授課或教材內容）、"holiday"（放假／停課）、"exam"（純考試／期中考／期末考）、"activity"（純報告／發表／同儕互評／繳交專題）。若同週同時有授課內容與小考或期中考檢討，請歸類為 "lecture"。',
                     '4. 只有 "lecture" 的 requires_material 為 true；放假、純考試與純活動設為 false。',
                     '5. 為每個 "lecture" 單元撰寫 1 句精簡的繁體中文核心學習目標（objectives），非授課週留空陣列；並保留原文的 topics 與重要進度 milestone。',
@@ -1062,7 +1064,12 @@ export async function generateSyllabusPlan(params: {
     console.warn('[study] LLM syllabus planning unavailable, falling back to automatic parser:', err instanceof Error ? err.message : err);
   }
 
-  // Cross-check: restore explicitly numbered weeks that the model dropped.
+  // Cross-check: drop weeks the model numbered itself, then restore explicitly numbered weeks that it dropped.
+  if (outline.table) {
+    const stated = new Set(outline.weeks.map(week => week.number));
+    plannedUnits = plannedUnits.filter(unit => stated.has(unit.week_number));
+    llmPlanned = plannedUnits.length > 0;
+  }
   if (llmPlanned && hasExplicitWeeks && plannedUnits.length < new Set(outline.weeks.map(week => week.number)).size) {
     const planned = new Set(plannedUnits.map(unit => unit.week_number));
     const rules = buildFallbackUnits(sourceText, en);
@@ -1082,6 +1089,7 @@ export async function generateSyllabusPlan(params: {
     plannedUnits = fallback.units;
     exams = fallback.exams;
   }
+  if (outline.table) exams = alignMilestonesWithTable(exams, outline.table);
 
   if (!plannedUnits.length) {
     throw new StudyHttpError(
@@ -1181,60 +1189,27 @@ export async function generateSyllabusPlan(params: {
     });
   }
 
-  // Create or safely update pinned Course Overview note (Refinement #4 protection).
-  const overviewMarkdown = sanitizeLatexDelimiters(
-    buildOverviewMarkdown({ course_title: courseTitle, summary, weeks, exams })
-  );
-  const overviewTitle = en ? `Course Overview · ${courseTitle}` : `課程總覽與時程 · ${courseTitle}`;
-
-  const existingOverview = previous?.overview_note_id ? store.personalNotes.get(previous.overview_note_id) : undefined;
-
-  let overviewUpdateMode: 'created' | 'updated' | 'appended' = 'created';
-  let finalMarkdown = overviewMarkdown;
-  let finalTitle = overviewTitle.slice(0, 160);
-  let keepManuallyEdited = false;
-
-  if (existingOverview) {
-    const prevDoc = store.documents.get(existingOverview.document_id);
-    if (existingOverview.manually_edited && prevDoc) {
-      const updateHeading = en
-        ? `## Syllabus Update (${formatTimestamp()})`
-        : `## 課綱更新（${formatTimestamp()}）`;
-      finalMarkdown = `${prevDoc.markdown.trimEnd()}\n\n---\n\n${updateHeading}\n\n${overviewMarkdown}`;
-      finalTitle = prevDoc.name;
-      overviewUpdateMode = 'appended';
-      keepManuallyEdited = true;
-    } else {
-      overviewUpdateMode = 'updated';
-    }
+  const milestoneMerge = previous ? mergeMilestones(previous.exams || [], exams) : null;
+  if (milestoneMerge) {
+    // A milestone may still point at a week that only an earlier import had. A numbered timetable settles which weeks exist.
+    const current = new Set(weeks.map((week) => week.week_number));
+    exams = milestoneMerge.exams.map((exam) =>
+      exam.week && !current.has(exam.week) && (priorWeeks.has(exam.week) || (outline.table && exam.date)) ? { ...exam, week: null } : exam);
   }
 
-  const noteId = existingOverview?.id || uuidHex();
-  const docId = await ingestDocument({
-    name: finalTitle,
-    raw: Buffer.from(finalMarkdown, 'utf-8'),
-    kind: 'personal',
-    originalId: null,
-    noteId,
-  });
-
-  if (existingOverview && existingOverview.document_id !== docId) {
-    const oldDoc = store.documents.get(existingOverview.document_id);
-    if (oldDoc) oldDoc.active = false;
-  }
-
-  store.personalNotes.set(noteId, {
-    id: noteId,
-    original_id: null,
-    document_id: docId,
-    pinned: true,
-    role: 'course_overview',
-    manually_edited: keepManuallyEdited,
+  const overview = await syncOverviewNote({
+    existingNoteId: previous?.overview_note_id ?? null,
+    courseTitle,
+    summary,
+    weeks,
+    exams,
+    courseUpdateLabel: en ? 'Syllabus Update' : '課綱更新',
   });
 
   const heuristicSchedule = detectScheduleFromSyllabusText(sourceText);
-  const detectedWeekdays = llmDetectedWeekdays.length
-    ? llmDetectedWeekdays
+  const confirmedWeekdays = weekdaysInSource(sourceText, llmDetectedWeekdays);
+  const detectedWeekdays = confirmedWeekdays.length
+    ? confirmedWeekdays
     : heuristicSchedule.detected_weekdays;
   const detectedStartDate = llmDetectedStartDate || heuristicSchedule.detected_start_date;
 
@@ -1260,8 +1235,10 @@ export async function generateSyllabusPlan(params: {
     summary,
     source_name: params.sourceName,
     parser_engine: params.reviewedParser ?? parserEngine,
-    overview_note_id: noteId,
-    overview_document_id: docId,
+    // A syllabus always makes a weekly course, even when its title contains "project" or "專題".
+    workspace_type: 'course',
+    overview_note_id: overview.noteId,
+    overview_document_id: overview.docId,
     weeks,
     exams,
     schedule: finalSchedule,
@@ -1285,9 +1262,13 @@ export async function generateSyllabusPlan(params: {
     created_folders: createdFolders,
     reused_folders: reusedFolders,
     skipped_non_material_weeks: skippedNonMaterialWeeks,
-    overview_note_id: noteId,
-    overview_document_id: docId,
-    overview_update_mode: overviewUpdateMode,
+    overview_note_id: overview.noteId,
+    overview_document_id: overview.docId,
+    overview_update_mode: overview.updateMode,
+    // What the import could read by itself, so the review step can say which values still need the user.
+    detected_schedule: { weekdays: detectedWeekdays, start_date: detectedStartDate },
+    kept_milestones: milestoneMerge?.kept ?? [],
+    milestone_date_changes: milestoneMerge?.date_changes ?? [],
   };
 }
 
@@ -1779,8 +1760,18 @@ function normalizeStemKey(stem: string): string {
   return stem.normalize('NFKC').toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '');
 }
 
-// Small models number every option ("1. …"); decimals such as "1.5" are left alone.
-const OPTION_PREFIX_RE = /^\s*(?:[（(](?:[A-Da-d]|[1-9])[）)]|(?:[A-D]|[1-9])\s*(?:[、):：）]|[.．](?!\d)))\s*/;
+// Small models number every option ("1. …"); decimals such as "1.5" and ratios such as "8:2" are left alone.
+const OPTION_PREFIX_RE = /^\s*(?:[（(](?:[A-Da-d]|[1-9])[）)]|[A-D]\s*(?:[、):：）]|[.．](?!\d))|[1-9]\s*(?:[、)）]|[:：](?!\s*\d)|[.．](?!\d)))\s*/;
+
+// Hints and explanations that point at an option by letter or position; such questions keep their order.
+const OPTION_REFERENCE_RE = new RegExp([
+  String.raw`(?:選項|选项|答案|正解|[Oo]ptions?|[Aa]nswer)\s*(?:是|為|为|應為|应为|選|选|is|:|：)?\s*[（(]?[A-D](?![A-Za-z])`,
+  String.raw`[（(][A-D][）)]`,
+  String.raw`選(?:擇)?\s*[A-D](?![A-Za-z])`,
+  String.raw`(?<![A-Za-z])[A-D]\s*(?:選項|选项|項|项|[Oo]ption|is (?:correct|wrong|incorrect))`,
+  String.raw`第\s*[一二三四1-4]\s*(?:個|个)?\s*(?:選項|选项|項|项)`,
+  String.raw`\b(?:[Ff]irst|[Ss]econd|[Tt]hird|[Ff]ourth|[Ll]ast)\s+(?:option|choice)`,
+].join('|'));
 
 function isEnglishSentence(text: string): boolean {
   return !/\p{Script=Han}/u.test(text) && (text.match(/[A-Za-z]{2,}/g)?.length ?? 0) >= 4;
@@ -1905,8 +1896,7 @@ async function generateQuizBatch(params: {
     const biased = opts[correctIndex].length > longestDistractor * 1.6 && opts[correctIndex].length - longestDistractor >= 12;
     // Shuffle so the key's position carries no signal, unless the text refers to options by letter.
     const order = [0, 1, 2, 3];
-    if (!/(?:選項|选项|答案|options?|answer)\s*[（(]?[A-D](?![A-Za-z])|[（(][A-D][）)]/i.test(`${hint}
-${explanation}`)) {
+    if (!OPTION_REFERENCE_RE.test(`${hint}\n${explanation}`)) {
       for (let i = order.length - 1; i > 0; i--) {
         const j = crypto.randomInt(i + 1);
         [order[i], order[j]] = [order[j], order[i]];

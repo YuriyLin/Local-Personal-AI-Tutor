@@ -18,6 +18,10 @@ build/
 .env
 .env.*
 !.env.example
+*.pem
+*.key
+*.p12
+*.pfx
 /.agents/
 /.claude/
 /.idea/
@@ -35,6 +39,16 @@ Desktop.ini
 /aita/FINAL-REPORT.md
 /AI_Tutor_Lab_Starter_English/
 /test_screenshot/
+
+# Design documents, plans and reports stay local; docs/demo holds only the README images
+/docs/*
+!/docs/demo/
+/docs/demo/*
+!/docs/demo/*.png
+*.doc
+*.docx
+*.ppt
+*.pptx
 *.pdf
 *.sqlite
 *.sqlite-*

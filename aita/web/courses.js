@@ -40,8 +40,8 @@
   let viewMonth = now.getMonth(); // 0..11
   let selectedDate = toLocalIso(now);
 
-  const hiddenCourseIds = new Set();
-  let activeTypeFilter = "all"; // all | lecture | exam | holiday | activity | custom
+  const hiddenCourseIds = new Set(readLocal("biibo-calendar-hidden", []));
+  let activeTypeFilter = "all"; // all | lecture | exam | deadline | holiday | activity | custom
   let activeCourseFilter = "all"; // all | course | project
 
   // Course editor modal state
@@ -229,20 +229,91 @@
   // ============================================================
   // Calendar Event Projection & Filtering
   // ============================================================
+  // Milestone kinds and dates come resolved from the server (src/timeline.ts), so the calendar and the
+  // scheduler always agree. This copy only classifies week titles.
   function milestoneKind(title, fallback = "activity") {
     const text = String(title || "").normalize("NFKC");
-    if (/\b(?:deadline|due|submit|submission|turn\s+in)\b|截止|繳交|提交/i.test(text)) return "deadline";
+    if (/\b(?:deadline|due|submit|submission|turn\s+in|hand\s+in)\b|截止|繳交|提交/i.test(text)) return "deadline";
+    if (/\bannounce(?:d|ment)?s?\b|公布|公告|放榜/i.test(text)) return "activity";
     if (/\b(?:presentations?|reports?|demos?|reviews?|discussions?)\b|發表|展示|報告|檢討/i.test(text)) return "activity";
     return /\b(?:mid[\s-]?terms?|final\s+exams?|exams?|quiz(?:zes)?|tests?)\b|期中考|期末考|考試|小考|測驗/i.test(text) ? "exam" : fallback;
   }
 
   function calendarTypeLabel(type) {
+    if (type === "deadline") return customCategoryLabel("deadline");
     return type === "activity" ? tr("報告 / 活動") : weekTypeLabel(type);
   }
 
-  function milestoneDate(event, anchor, weekdays, year) {
-    return parseExplicitDate(event.date, year) || parseExplicitDate(event.title, year)
-      || (event.week ? projectWeekDates(anchor, event.week, weekdays)[0] : null);
+  const EVENT_WEIGHT = { lecture: 1, holiday: 2, activity: 2, exam: 3, deadline: 3 };
+
+  // A milestone without a date is only a gap when no start date could give it one.
+  function undatedMilestones(course) {
+    const hasAnchor = Boolean(course.schedule_info?.anchor);
+    return (course.exams || []).filter(ex => !ex.resolved_date && (hasAnchor || !ex.linked_week));
+  }
+
+  function needsStartDate(course) {
+    return !isProjectWorkspace(course) && Boolean(course.weeks?.length) && !course.schedule_info?.anchor;
+  }
+
+  function courseCalendarItems(course) {
+    const items = [];
+    const p = getPalette(course.schedule?.color);
+    const milestones = (course.exams || []).filter(ex => isValidIso(ex.resolved_date));
+    const merged = new Set();
+
+    for (const week of course.weeks || []) {
+      const dates = week.dates || [];
+      if (!dates.length) continue;
+      const type = week.week_type === "exam" ? milestoneKind(week.title, "exam") : week.week_type || "lecture";
+      const recurring = type === "lecture" || type === "holiday";
+      // An exam or activity week and the milestone that names it are one event, shown on the milestone's date
+      // even when that is not a class day.
+      const exam = recurring ? null : milestones.find(ex => !merged.has(ex) && ex.linked_week === week.week_number);
+      if (exam) merged.add(exam);
+      const eventType = exam && (EVENT_WEIGHT[exam.kind] || 0) > EVENT_WEIGHT[type] ? exam.kind : type;
+      // Lectures & holidays appear on all meeting weekdays; exams and activities on the first one.
+      for (const d of exam ? [exam.resolved_date] : recurring ? dates : dates.slice(0, 1)) {
+        items.push({
+          id: `week-${course.id}-${week.week_number}-${d}`,
+          date: d,
+          kind: "course_week",
+          eventType,
+          visualWeight: EVENT_WEIGHT[eventType] || 1,
+          course,
+          week,
+          ...(exam ? { exam } : {}),
+          palette: p,
+          title: exam?.title || week.title,
+          shortLabel: `W${week.week_number}`,
+          time: ""
+        });
+      }
+    }
+
+    for (const ex of milestones) {
+      if (merged.has(ex)) continue;
+      const sameTitle = items.find(item => !item.exam && item.date === ex.resolved_date
+        && item.title.toLowerCase() === String(ex.title || "").toLowerCase());
+      if (sameTitle) {
+        sameTitle.exam = ex;
+        continue;
+      }
+      items.push({
+        id: `exam-${course.id}-${course.exams.indexOf(ex)}`,
+        date: ex.resolved_date,
+        kind: "course_exam",
+        eventType: ex.kind || "activity",
+        visualWeight: EVENT_WEIGHT[ex.kind] || 2,
+        course,
+        exam: ex,
+        palette: p,
+        title: ex.title,
+        shortLabel: ex.linked_week ? `W${ex.linked_week}` : "",
+        time: ""
+      });
+    }
+    return items;
   }
 
   function buildAllCalendarItems() {
@@ -257,63 +328,7 @@
 
     for (const course of coursesData) {
       if (hiddenCourseIds.has(course.id)) continue;
-      const p = getPalette(course.schedule?.color);
-      const anchor = course.schedule?.start_date_override || calendarSettings.semester_start_date;
-      const weekdays = course.schedule?.weekdays?.length ? course.schedule.weekdays : [1];
-      const anchorYear = anchor && isValidIso(anchor) ? Number(anchor.slice(0, 4)) : viewYear;
-
-      const weeksByDateAndTitle = new Map();
-      if (anchor && isValidIso(anchor)) {
-        for (const week of course.weeks || []) {
-          const dates = projectWeekDates(anchor, week.week_number, weekdays);
-          const type = week.week_type === "exam" && milestoneKind(week.title, "exam") !== "exam"
-            ? "activity" : week.week_type || "lecture";
-          // Lectures & holidays appear on all meeting weekdays; pure exams/activities appear on the primary meeting day.
-          const targetDates = (type === "lecture" || type === "holiday") ? dates : dates.slice(0, 1);
-          for (const d of targetDates) {
-            const item = {
-              id: `week-${course.id}-${week.week_number}-${d}`,
-              date: d,
-              kind: "course_week",
-              eventType: type,
-              visualWeight: type === "exam" ? 3 : type === "lecture" ? 1 : 2,
-              course,
-              week,
-              palette: p,
-              title: week.title,
-              shortLabel: `W${week.week_number}`,
-              time: ""
-            };
-            weeksByDateAndTitle.set(`${d}::${week.title.toLowerCase()}`, item);
-            pushItem(d, item);
-          }
-        }
-      }
-
-      for (let i = 0; i < (course.exams || []).length; i++) {
-        const ex = course.exams[i];
-        const date = milestoneDate(ex, anchor, weekdays, anchorYear);
-        if (!date) continue;
-        const matchingWeek = weeksByDateAndTitle.get(`${date}::${String(ex.title || "").toLowerCase()}`);
-        if (matchingWeek && !matchingWeek.exam) {
-          matchingWeek.exam = ex;
-          continue;
-        }
-        const type = milestoneKind(ex.title) === "exam" ? "exam" : "activity";
-        pushItem(date, {
-          id: `exam-${course.id}-${i}-${date}`,
-          date,
-          kind: "course_exam",
-          eventType: type,
-          visualWeight: type === "exam" ? 3 : 2,
-          course,
-          exam: ex,
-          palette: p,
-          title: ex.title,
-          shortLabel: ex.week ? `W${ex.week}` : "",
-          time: ""
-        });
-      }
+      for (const item of courseCalendarItems(course)) pushItem(item.date, item);
     }
 
     for (const evt of customEvents) {
@@ -324,7 +339,7 @@
         id: `custom-${evt.id}`,
         date: evt.date,
         kind: "custom",
-        eventType: evt.category === "exam" ? "exam" : "custom",
+        eventType: evt.category === "exam" || evt.category === "deadline" ? evt.category : "custom",
         customCategory: evt.category,
         visualWeight: 3,
         course: linkedCourse,
@@ -342,7 +357,7 @@
       const kept = list.filter(item => {
         if (activeTypeFilter === "all") return true;
         if (activeTypeFilter === "custom") return item.kind === "custom";
-        if (activeTypeFilter === "exam") return item.eventType === "exam";
+        if (activeTypeFilter === "exam" || activeTypeFilter === "deadline") return item.eventType === activeTypeFilter;
         return item.kind !== "custom" && item.eventType === activeTypeFilter;
       });
       if (!kept.length) continue;
@@ -360,9 +375,6 @@
 
   function findNextMilestone(course) {
     const today = toLocalIso(new Date());
-    const anchor = course.schedule?.start_date_override || calendarSettings.semester_start_date;
-    const weekdays = course.schedule?.weekdays?.length ? course.schedule.weekdays : [1];
-    const anchorYear = anchor && isValidIso(anchor) ? Number(anchor.slice(0, 4)) : new Date().getFullYear();
     const projectMode = isProjectWorkspace(course);
 
     const candidates = [];
@@ -373,15 +385,16 @@
     };
     const scheduledWeeks = new Set();
     for (const ex of course.exams || []) {
-      const date = milestoneDate(ex, anchor, weekdays, anchorYear);
-      if (date && ex.week) scheduledWeeks.add(ex.week);
-      add(ex.title, date, milestoneKind(ex.title));
+      if (ex.resolved_date && ex.linked_week) scheduledWeeks.add(ex.linked_week);
+      add(ex.title, ex.resolved_date, ex.kind);
     }
     for (const week of course.weeks || []) {
       if (scheduledWeeks.has(week.week_number) || (week.week_type !== "exam" && !week.milestone)) continue;
       const title = week.milestone || week.title;
+      const classDate = week.dates?.[0];
+      const written = classDate ? parseExplicitDate(title, Number(classDate.slice(0, 4))) : null;
       const weekKind = milestoneKind(week.title, week.week_type === "exam" ? "exam" : "activity");
-      add(title, milestoneDate({ title, week: week.week_number }, anchor, weekdays, anchorYear), milestoneKind(title, weekKind));
+      add(title, written || classDate, milestoneKind(title, weekKind));
     }
     for (const event of customEvents) {
       if (event.course_id === course.id && !event.completed && (event.category === "exam" || event.category === "deadline")) {
@@ -556,25 +569,11 @@
             : (english() ? "Remove course plan" : "移除課程規劃"),
           async () => {
             closeMenu();
-            const ok = await window.biiboConfirm({
-              title: isProject
-                ? (english() ? "Remove project plan?" : "移除專案規劃？")
-                : (english() ? "Remove course plan?" : "移除課程規劃？"),
-              message: isProject
-                ? (english()
-                    ? `This will remove the project workspace “${course.course_title}”. Uploaded materials, notes, and folders will be kept.`
-                    : `將移除「${course.course_title}」的專案規劃，已上傳的教材、筆記與資料夾皆會完整保留。`)
-                : (english()
-                    ? `This will remove the course plan for “${course.course_title}”. Uploaded materials, notes, and folders will be kept.`
-                    : `將移除「${course.course_title}」的規劃，已上傳的教材、筆記與資料夾皆會完整保留。`),
-              confirmLabel: tr("確定移除"),
-              cancelLabel: tr("取消"),
-              tone: "danger"
-            });
-            if (!ok) return;
             menuButton.disabled = true;
             try {
-              await deleteCourse(course.id);
+              const result = await window.biiboDeleteCourse(course, isProject);
+              if (!result) return;
+              await afterCourseDeleted(course, result, isProject);
               (grid.querySelector(".course-card-menu-button") || $("courses-empty-create"))?.focus();
             } finally {
               menuButton.disabled = false;
@@ -708,6 +707,7 @@
             ["all", "All"],
             ["lecture", "Lectures"],
             ["exam", "Exams"],
+            ["deadline", "Due"],
             ["holiday", "Holidays"],
             ["activity", calendarTypeLabel("activity")],
             ["custom", "Custom"]
@@ -716,6 +716,7 @@
             ["all", "全部"],
             ["lecture", "授課"],
             ["exam", "考試"],
+            ["deadline", "截止"],
             ["holiday", "放假"],
             ["activity", calendarTypeLabel("activity")],
             ["custom", "自訂"]
@@ -725,7 +726,9 @@
         const btn = button(label, () => {
           activeTypeFilter = id;
           renderCalendar();
+          typeContainer.querySelector(`[data-type="${id}"]`)?.focus();
         }, "cal-type-btn");
+        btn.dataset.type = id;
         btn.setAttribute("aria-pressed", String(activeTypeFilter === id));
         frag.append(btn);
       }
@@ -745,6 +748,8 @@
           const visible = !hiddenCourseIds.has(course.id);
           const chip = element("button", undefined, `cal-course-toggle${visible ? " is-active" : ""}`);
           chip.type = "button";
+          chip.dataset.courseId = course.id;
+          chip.title = course.course_title;
           chip.setAttribute("aria-pressed", String(visible));
           chip.style.setProperty("--course-accent", p.accent);
           chip.style.setProperty("--course-tint", p.tint);
@@ -757,7 +762,9 @@
           chip.addEventListener("click", () => {
             if (hiddenCourseIds.has(course.id)) hiddenCourseIds.delete(course.id);
             else hiddenCourseIds.add(course.id);
+            try { saveLocal("biibo-calendar-hidden", [...hiddenCourseIds]); } catch { /* the choice still applies now */ }
             renderCalendar();
+            [...courseContainer.querySelectorAll(".cal-course-toggle")].find(el => el.dataset.courseId === course.id)?.focus();
           });
           frag.append(chip);
         }
@@ -765,6 +772,99 @@
       }
     }
 
+  }
+
+  // ============================================================
+  // Rendering: what the calendar cannot show yet, and how to fix it
+  // ============================================================
+  async function saveCourseStart(course, startDate) {
+    const url = `/api/courses/${encodeURIComponent(course.id)}`;
+    await parseJson(await api(url, {
+      method: "PUT",
+      ...json({ schedule: { ...course.schedule, start_date_override: startDate } })
+    }), url);
+    await loadCoursesData();
+    window.showBiiboToast?.(
+      english() ? "Start date saved" : "已設定開學日",
+      `${course.course_title} · ${startDate}`
+    );
+  }
+
+  function noticeRow(text, actions) {
+    const row = element("div", undefined, "cal-notice");
+    const wrap = element("div", undefined, "cal-notice-actions");
+    wrap.append(...actions);
+    row.append(element("p", text, "cal-notice-text"), wrap);
+    return row;
+  }
+
+  function renderCalendarNotices() {
+    const box = $("cal-notices");
+    if (!box) return;
+    const rows = [];
+    const dismissed = readLocal("biibo-calendar-notices", []);
+
+    const missing = coursesData.filter(needsStartDate);
+    if (missing.length) {
+      const weeks = missing.reduce((sum, c) => sum + c.weeks.length, 0);
+      const names = missing.map(c => c.course_title).join(english() ? ", " : "、");
+      const allSuggested = missing.every(c => c.schedule_info.suggested_start);
+      rows.push(noticeRow(
+        english()
+          ? `${weeks} weeks are not on the calendar because ${missing.length} course${missing.length > 1 ? "s have" : " has"} no start date${allSuggested ? "" : `: ${names}`}`
+          : `有 ${weeks} 週還沒排上月曆，因為 ${missing.length} 門課沒有開學日${allSuggested ? "" : `：${names}`}`,
+        [button(english() ? "Set for all courses" : "設定全學期開學日", () => {
+          const input = $("semester-start-input");
+          input?.scrollIntoView({ block: "center" });
+          input?.focus();
+          try { input?.showPicker?.(); } catch { /* the field is focused either way */ }
+        }, "cal-notice-btn")]
+      ));
+    }
+
+    for (const course of coursesData) {
+      const hint = course.schedule_info?.suggested_start;
+      if (!hint || isProjectWorkspace(course) || !course.weeks?.length) continue;
+      const unset = !course.schedule_info.anchor;
+      // One date that disagrees with a start date the user chose is not enough to question it.
+      if (!unset && hint.votes < 2) continue;
+      const key = `${course.id}:${hint.date}`;
+      if (dismissed.includes(key)) continue;
+      const basis = hint.basis[0];
+      const evidence = english()
+        ? `“${basis.title}” is on ${basis.date} in Week ${basis.week}`
+        : `「${basis.title}」在 ${basis.date}，是第 ${basis.week} 週`;
+      const text = unset
+        ? (english()
+          ? `${course.course_title}: ${evidence}, so Week 1 starts ${hint.date}.`
+          : `${course.course_title}：${evidence}，推算第 1 週從 ${hint.date} 開始。`)
+        : (english()
+          ? `${course.course_title}: ${evidence}, which does not match the start date ${course.schedule_info.anchor}.`
+          : `${course.course_title}：${evidence}，和目前的開學日 ${course.schedule_info.anchor} 對不起來。`);
+      const apply = button(english() ? `Use ${hint.date}` : `使用 ${hint.date}`, () => saveCourseStart(course, hint.date), "cal-notice-btn");
+      const dismiss = button(english() ? "Dismiss" : "忽略", () => {
+        try { saveLocal("biibo-calendar-notices", [...dismissed, key].slice(-60)); } catch { /* shown again next time */ }
+        renderCalendarNotices();
+        $("cal-prev-month")?.focus();
+      }, "cal-notice-btn is-quiet");
+      rows.push(noticeRow(text, [apply, dismiss]));
+    }
+
+    for (const course of coursesData) {
+      const undated = undatedMilestones(course);
+      if (!undated.length) continue;
+      const names = undated.slice(0, 3).map(ex => ex.title).join(english() ? ", " : "、");
+      const more = undated.length > 3 ? "…" : "";
+      rows.push(noticeRow(
+        english()
+          ? `${course.course_title}: ${undated.length} milestone${undated.length > 1 ? "s have" : " has"} no date (${names}${more})`
+          : `${course.course_title}：${undated.length} 個時程還沒有日期（${names}${more}）`,
+        [button(english() ? "Add dates" : "補上日期", () => openCourseEditor(course, "exams"), "cal-notice-btn")]
+      ));
+    }
+
+    box.replaceChildren(...rows);
+    box.hidden = !rows.length;
   }
 
   function renderWeekdayHeader() {
@@ -792,7 +892,8 @@
     if (item.visualWeight === 2) {
       // Mid weight: soft hairline tag for holiday / activity
       const tag = element("div", undefined, `cal-evt-mid is-${item.eventType}`);
-      const prefix = element("span", calendarTypeLabel(item.eventType), "cal-evt-prefix");
+      // The full "報告 / 活動" label would leave no room for the title in a cell.
+      const prefix = element("span", weekTypeLabel(item.eventType), "cal-evt-prefix");
       const text = element("span", item.title, "cal-evt-text");
       tag.append(prefix, text);
       return tag;
@@ -807,14 +908,46 @@
 
     const prefixLabel = item.kind === "custom"
       ? customCategoryLabel(item.customCategory)
-      : weekTypeLabel("exam");
+      : calendarTypeLabel(item.eventType);
     const prefix = element("span", prefixLabel, "cal-evt-prefix");
     const text = element("span", item.title, "cal-evt-text");
     block.append(prefix, text);
     return block;
   }
 
+  function goToDate(iso, focusCell = false) {
+    selectedDate = iso;
+    const dt = parseUtcDate(iso);
+    viewYear = dt.getUTCFullYear();
+    viewMonth = dt.getUTCMonth();
+    renderCalendar();
+    if (focusCell) $("cal-grid")?.querySelector(`[data-date="${iso}"]`)?.focus();
+  }
+
+  // Shows another month and keeps a selected day in it, so the grid always has one focusable cell.
+  function shiftMonth(delta, focusCell = false) {
+    const target = new Date(Date.UTC(viewYear, viewMonth + delta, 1));
+    const lastDay = new Date(Date.UTC(target.getUTCFullYear(), target.getUTCMonth() + 1, 0)).getUTCDate();
+    target.setUTCDate(Math.min(Number(selectedDate.slice(8)), lastDay));
+    goToDate(formatUtcIso(target), focusCell);
+  }
+
+  function onCalendarKeydown(event) {
+    const iso = event.target.closest?.("[data-date]")?.dataset.date;
+    if (!iso || event.altKey || event.ctrlKey || event.metaKey) return;
+    const weekday = (parseUtcDate(iso).getUTCDay() + 6) % 7;
+    const step = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -7, ArrowDown: 7, Home: -weekday, End: 6 - weekday }[event.key];
+    if (step !== undefined) {
+      event.preventDefault();
+      goToDate(addUtcDays(iso, step), true);
+    } else if (event.key === "PageUp" || event.key === "PageDown") {
+      event.preventDefault();
+      shiftMonth(event.key === "PageUp" ? -1 : 1, true);
+    }
+  }
+
   function renderCalendar() {
+    renderCalendarNotices();
     renderCalendarFilters();
     renderWeekdayHeader();
 
@@ -836,7 +969,13 @@
     const todayIso = toLocalIso(new Date());
 
     const frag = document.createDocumentFragment();
+    let row = null;
     for (let i = 0; i < 42; i++) {
+      if (i % 7 === 0) {
+        row = element("div", undefined, "calendar-row");
+        row.setAttribute("role", "row");
+        frag.append(row);
+      }
       const iso = addUtcDays(gridStartIso, i);
       const dt = parseUtcDate(iso);
       const inCurrentMonth = dt.getUTCMonth() === viewMonth && dt.getUTCFullYear() === viewYear;
@@ -849,7 +988,12 @@
       cell.dataset.date = iso;
       cell.setAttribute("role", "gridcell");
       cell.setAttribute("aria-selected", String(isSelected));
-      cell.setAttribute("aria-label", `${formatDisplayDate(iso)}${dayItems.length ? `, ${dayItems.length}` : ""}`);
+      cell.tabIndex = isSelected ? 0 : -1;
+      if (isToday) cell.setAttribute("aria-current", "date");
+      const spoken = dayItems.slice(0, 5).map(item =>
+        `${item.kind === "custom" ? customCategoryLabel(item.customCategory) : calendarTypeLabel(item.eventType)} ${item.title}`);
+      if (dayItems.length > 5) spoken.push(english() ? `${dayItems.length - 5} more` : `另有 ${dayItems.length - 5} 項`);
+      cell.setAttribute("aria-label", [`${formatDisplayDate(iso)} ${formatDisplayWeekday(iso)}`, ...spoken].join(english() ? ", " : "，"));
       if (!inCurrentMonth) cell.classList.add("is-outside");
       if (isToday) cell.classList.add("is-today");
       if (isSelected) cell.classList.add("is-selected");
@@ -871,15 +1015,8 @@
       }
 
       cell.append(topRow, listWrap);
-      cell.addEventListener("click", () => {
-        selectedDate = iso;
-        if (!inCurrentMonth) {
-          viewYear = dt.getUTCFullYear();
-          viewMonth = dt.getUTCMonth();
-        }
-        renderCalendar();
-      });
-      frag.append(cell);
+      cell.addEventListener("click", () => goToDate(iso, true));
+      row.append(cell);
     }
 
     grid.replaceChildren(frag);
@@ -923,7 +1060,7 @@
     const dateLabel = $("cal-milestone-date");
     dateLabel.dateTime = date;
     dateLabel.textContent = `${formatDisplayDate(date)} · ${formatDisplayWeekday(date)}`;
-    $("cal-milestone-type").textContent = calendarTypeLabel(milestoneKind(exam.title) === "exam" ? "exam" : "activity");
+    $("cal-milestone-type").textContent = calendarTypeLabel(exam.kind || "activity");
     $("cal-milestone-notes").textContent = exam.notes?.trim() || tr("尚未新增備註");
 
     const examIndex = Array.isArray(course.exams) ? course.exams.indexOf(exam) : -1;
@@ -970,17 +1107,18 @@
         courseBadge.append(dot, document.createTextNode(`${course.course_title} · ${week.label}`));
 
         const typeTag = element("span", calendarTypeLabel(item.eventType), "cal-detail-type");
-        if (item.eventType === "exam") {
+        if (item.visualWeight === 3) {
           typeTag.style.backgroundColor = p.tint;
           typeTag.style.color = p.ink;
           typeTag.style.borderColor = p.border;
         }
         head.append(courseBadge, typeTag);
 
-        const titleEl2 = element("h4", week.title, "cal-detail-title");
+        const titleEl2 = element("h4", item.title, "cal-detail-title");
         card.append(head, titleEl2);
 
         const descParts = [];
+        if (item.title !== week.title) descParts.push(week.title);
         if (week.milestone) descParts.push(week.milestone);
         if (week.objectives?.length) descParts.push(week.objectives[0]);
         else if (week.topics?.length) descParts.push(week.topics.slice(0, 3).join(" · "));
@@ -1012,7 +1150,7 @@
             "a",
             item.eventType === "exam"
               ? (english() ? "Exam review with BIIBO" : "請 BIIBO 規劃考前複習")
-              : item.eventType === "activity"
+              : item.eventType === "activity" || item.eventType === "deadline"
                 ? (english() ? "Prepare checklist" : "產生課堂準備清單")
                 : (english() ? "Pre-class preview" : "BIIBO 課前預習"),
             resourceClass
@@ -1020,9 +1158,11 @@
           previewLink.href = `/?course=${encodeURIComponent(course.id)}&previewWeek=${encodeURIComponent(week.week_number)}`;
           actions.append(previewLink);
 
-          const uploadLink = element("a", english() ? "Upload slides" : "上傳講義", "cal-detail-btn");
-          uploadLink.href = `/?course=${encodeURIComponent(course.id)}&uploadWeek=${encodeURIComponent(week.week_number)}`;
-          actions.append(uploadLink);
+          if ((week.week_type || "lecture") === "lecture") {
+            const uploadLink = element("a", english() ? "Upload slides" : "上傳講義", "cal-detail-btn");
+            uploadLink.href = `/?course=${encodeURIComponent(course.id)}&uploadWeek=${encodeURIComponent(week.week_number)}`;
+            actions.append(uploadLink);
+          }
         }
 
         const editBtn = button(english() ? "Edit unit" : "微調本週", () => {
@@ -1425,24 +1565,28 @@
     if (typeof syncAllCustomSelects === "function") syncAllCustomSelects();
   }
 
+  function blankLectureWeek(number, title) {
+    return {
+      week_number: number,
+      label: `Week ${number}`,
+      title,
+      week_type: "lecture",
+      requires_material: true,
+      folder_id: null,
+      folder_name: null,
+      topics: [],
+      objectives: [],
+      milestone: "",
+      material_count: 0
+    };
+  }
+
   function batchGenerateWeeks(targetCount) {
     const existing = new Set(editorWeeks.map(w => Number(w.week_number)));
     let added = 0;
     for (let n = 1; n <= targetCount; n++) {
       if (existing.has(n)) continue;
-      editorWeeks.push({
-        week_number: n,
-        label: `Week ${n}`,
-        title: english() ? `Week ${n} Topic` : `第 ${n} 週主題`,
-        week_type: "lecture",
-        requires_material: true,
-        folder_id: null,
-        folder_name: null,
-        topics: [],
-        objectives: [],
-        milestone: "",
-        material_count: 0
-      });
+      editorWeeks.push(blankLectureWeek(n, english() ? `Week ${n} Topic` : `第 ${n} 週主題`));
       added++;
     }
     editorWeeks.sort((a, b) => (Number(a.week_number) || 0) - (Number(b.week_number) || 0));
@@ -1487,10 +1631,27 @@
       // Real native date picker (consistent across the app)
       const dateInput = element("input", undefined, "ce-exam-date");
       dateInput.type = "date";
-      dateInput.value = isValidIso(ex.date) ? ex.date : (parseExplicitDate(ex.date) || "");
+      dateInput.value = isValidIso(ex.date) ? ex.date : (ex.written_date || "");
       dateInput.setAttribute("aria-label", english() ? "Explicit date" : "明確日期");
-      dateInput.addEventListener("change", () => { ex.date = dateInput.value; });
-      dateInput.addEventListener("input", () => { ex.date = dateInput.value; });
+      const dateHint = element("p", undefined, "ce-exam-hint");
+      const syncDateHint = () => {
+        const week = editorWeeks.find(w => Number(w.week_number) === Number(ex.week));
+        const anchor = ($("ce-use-custom-start").checked && $("ce-start-date").value) || calendarSettings.semester_start_date;
+        const projected = !dateInput.value && week && isValidIso(anchor)
+          ? projectWeekDates(anchor, Number(ex.week), editorWeekdays)[0] : null;
+        dateHint.classList.toggle("is-missing", !dateInput.value && !projected);
+        dateHint.hidden = Boolean(dateInput.value);
+        dateHint.textContent = projected
+          ? (english() ? `Shown on ${projected} (first class of Week ${ex.week})` : `會顯示在 ${projected}（第 ${ex.week} 週第一次上課）`)
+          : (english() ? "No date yet, so it is not on the calendar" : "還沒有日期，不會出現在月曆上");
+      };
+      const onDateEdit = () => {
+        ex.date = dateInput.value;
+        ex.written_date = "";
+        syncDateHint();
+      };
+      dateInput.addEventListener("change", onDateEdit);
+      dateInput.addEventListener("input", onDateEdit);
 
       // Linked week dropdown populated from Tab 2 weekly units
       const weekSelect = element("select", undefined, "ce-exam-week");
@@ -1515,6 +1676,7 @@
       weekSelect.addEventListener("change", () => {
         const v = Number(weekSelect.value);
         ex.week = Number.isInteger(v) && v >= 1 ? v : null;
+        syncDateHint();
       });
       weekSelects.push(weekSelect);
 
@@ -1535,7 +1697,8 @@
       notesInput.setAttribute("aria-label", english() ? "Milestone notes" : "備註說明");
       notesInput.addEventListener("input", () => { ex.notes = notesInput.value; });
 
-      row.append(topLine, notesInput);
+      row.append(topLine, dateHint, notesInput);
+      syncDateHint();
       frag.append(row);
     });
     list.replaceChildren(frag);
@@ -1610,7 +1773,9 @@
       editorExams = (course.exams || []).map(e => ({
         title: e.title || "",
         date: e.date || "",
-        week: e.week || null,
+        // What a year-less date such as "Nov. 2" stands for; the original text is kept unless it is edited.
+        written_date: e.resolved_from === "date" || e.resolved_from === "title" ? e.resolved_date : "",
+        week: e.week || e.linked_week || null,
         notes: e.notes || ""
       }));
     } else {
@@ -1635,21 +1800,7 @@
       $("ce-start-date").value = calendarSettings.semester_start_date || "";
       $("ce-location").value = "";
 
-      editorWeeks = [
-        {
-          week_number: 1,
-          label: "Week 1",
-          title: english() ? "Course Introduction" : "課程導論",
-          week_type: "lecture",
-          requires_material: true,
-          folder_id: null,
-          folder_name: null,
-          topics: [],
-          objectives: [],
-          milestone: "",
-          material_count: 0
-        }
-      ];
+      editorWeeks = [blankLectureWeek(1, english() ? "Course Introduction" : "課程導論")];
       editorStages = english()
         ? [
             { name: "00-Official Rules", official: true, material_count: 0 },
@@ -1753,16 +1904,37 @@
     renderCalendar();
   }
 
-  async function deleteCourse(courseId) {
-    const endpoint = `/api/courses/${encodeURIComponent(courseId)}`;
-    await parseJson(await api(endpoint, { method: "DELETE" }), endpoint);
+  async function afterCourseDeleted(course, result, isProject) {
     await loadCoursesData();
     if (typeof window.refreshSyllabusPlan === "function") await window.refreshSyllabusPlan();
+    if (result.mode === "content" && typeof window.refreshLibraryAfterCourseDelete === "function") {
+      await window.refreshLibraryAfterCourseDelete();
+    }
+    const title = result.mode === "content"
+      ? tr(isProject ? "已刪除專案與內容" : "已刪除課程與內容")
+      : tr(isProject ? "已移除專案規劃" : "已移除課程規劃");
+    window.showBiiboToast?.(title, course.course_title || "");
   }
 
   window.refreshCoursesView = async () => {
     if (!inCourses) return;
     await loadCoursesData();
+  };
+
+  window.biiboProjectWeekDates = projectWeekDates;
+
+  // Opens the month that holds the course's next date, so a new plan is visible at once.
+  window.showCourseOnCalendar = async courseId => {
+    await loadCoursesData();
+    const course = coursesData.find(c => c.id === courseId);
+    if (course) {
+      if (hiddenCourseIds.delete(courseId)) saveLocal("biibo-calendar-hidden", [...hiddenCourseIds]);
+      activeTypeFilter = "all";
+      const today = toLocalIso(new Date());
+      const dates = courseCalendarItems(course).map(item => item.date).sort();
+      goToDate(dates.find(d => d >= today) || dates[dates.length - 1] || today);
+    }
+    document.querySelector(".courses-calendar-section")?.scrollIntoView({ block: "start" });
   };
 
   // ============================================================
@@ -1787,8 +1959,7 @@
           if (status.textContent === "已儲存" || status.textContent === "Saved") status.textContent = "";
         }, 2000);
       }
-      renderCoursesGrid();
-      renderCalendar();
+      await loadCoursesData();
     } catch (error) {
       if (status) status.textContent = "";
       report(error);
@@ -1799,8 +1970,10 @@
   $("courses-empty-import")?.addEventListener("click", () => window.openNewSyllabusImport?.());
   $("courses-create-btn")?.addEventListener("click", () => openCourseEditor(null, "basic", "course"));
   $("courses-empty-create")?.addEventListener("click", () => openCourseEditor(null, "basic", "course"));
-  $("courses-create-project-btn")?.addEventListener("click", () => openCourseEditor(null, "basic", "project"));
-  $("courses-empty-project")?.addEventListener("click", () => openCourseEditor(null, "basic", "project"));
+  // Same form as in the workspace, so files, templates and a pasted timeline are available here too.
+  const createProject = () => window.openNewProjectModal ? window.openNewProjectModal() : openCourseEditor(null, "basic", "project");
+  $("courses-create-project-btn")?.addEventListener("click", createProject);
+  $("courses-empty-project")?.addEventListener("click", createProject);
 
   for (const filterBtn of document.querySelectorAll(".courses-filter-btn")) {
     filterBtn.addEventListener("click", () => {
@@ -1841,22 +2014,15 @@
   });
 
   $("cal-prev-month")?.addEventListener("click", () => {
-    viewMonth -= 1;
-    if (viewMonth < 0) { viewMonth = 11; viewYear -= 1; }
-    renderCalendar();
+    shiftMonth(-1);
   });
   $("cal-next-month")?.addEventListener("click", () => {
-    viewMonth += 1;
-    if (viewMonth > 11) { viewMonth = 0; viewYear += 1; }
-    renderCalendar();
+    shiftMonth(1);
   });
   $("cal-today-btn")?.addEventListener("click", () => {
-    const today = new Date();
-    viewYear = today.getFullYear();
-    viewMonth = today.getMonth();
-    selectedDate = toLocalIso(today);
-    renderCalendar();
+    goToDate(toLocalIso(new Date()));
   });
+  $("cal-grid")?.addEventListener("keydown", onCalendarKeydown);
 
   window.openCustomEventWithDraft = async draft => {
     if (!coursesData.length || (draft?.course_id && !coursesData.some(c => c.id === draft.course_id))) {
@@ -1875,6 +2041,68 @@
   // ============================================================
   let smartPlanBatchId = "";
   let smartPlanTasks = [];
+  let smartPlanResult = null;
+  let smartSkipDays = readLocal("biibo-schedule-skip-days", []).filter(d => Number.isInteger(d) && d >= 0 && d <= 6);
+
+  function renderSmartSkipDays() {
+    const wrap = $("ss-skip-days");
+    if (!wrap) return;
+    wrap.replaceChildren(...WEEKDAY_ORDER.map(wd => {
+      const skipped = smartSkipDays.includes(wd);
+      const btn = button(english() ? WEEKDAY_EN_SHORT[wd] : `週${WEEKDAY_ZH_SHORT[wd]}`, () => {
+        const next = skipped ? smartSkipDays.filter(d => d !== wd) : [...smartSkipDays, wd];
+        if (next.length === 7) {
+          $("ss-status").textContent = english() ? "Keep at least one weekday for studying." : "請至少保留一個可以安排的星期。";
+          return;
+        }
+        smartSkipDays = next;
+        try { saveLocal("biibo-schedule-skip-days", smartSkipDays); } catch { /* applies to this plan only */ }
+        renderSmartSkipDays();
+        markSmartPlanStale();
+        wrap.querySelector(`[data-day="${wd}"]`)?.focus();
+      }, `ce-weekday-btn${skipped ? " is-selected" : ""}`);
+      btn.dataset.day = String(wd);
+      btn.setAttribute("aria-pressed", String(skipped));
+      return btn;
+    }));
+  }
+
+  // The preview only matches the settings it was made with.
+  function markSmartPlanStale() {
+    if (!smartPlanTasks.length) return;
+    $("ss-status").textContent = english()
+      ? "Settings changed. Generate again to update the preview."
+      : "設定已變更，請重新生成預覽。";
+  }
+
+  function renderSmartWarnings() {
+    const box = $("ss-warnings");
+    if (!box) return;
+    const lines = [];
+    for (const w of smartPlanResult?.warnings || []) {
+      if (w.code === "missing_start_date") {
+        lines.push(english()
+          ? `${w.course_title} has no start date, so its classes and weekly exams were left out.`
+          : `${w.course_title} 沒有開學日，上課與依週次的考試沒有排進來。`);
+      } else {
+        const names = w.items.slice(0, 3).join(english() ? ", " : "、") + (w.items.length > 3 ? "…" : "");
+        lines.push(english()
+          ? `${w.course_title}: no date for ${names}, so nothing was planned for it.`
+          : `${w.course_title}：${names} 還沒有日期，沒有排進來。`);
+      }
+    }
+    const left = smartPlanResult?.unscheduled || [];
+    if (left.length) {
+      const names = left.map(u => u.title.includes(u.course_title) ? u.title : `${u.title}（${u.course_title}）`);
+      const shown = names.slice(0, 3).join(english() ? "; " : "；") + (names.length > 3 ? "…" : "");
+      lines.push(english()
+        ? `${left.length} tasks did not fit. Raise the daily limit or extend the window to include them. ${shown}`
+        : `有 ${left.length} 項排不進去，可提高每日上限或拉長排程視窗。${shown}`);
+    }
+    box.hidden = !lines.length;
+    box.replaceChildren(...lines.slice(0, 6).map(text => element("li", text)));
+    if (lines.length > 6) box.append(element("li", english() ? `${lines.length - 6} more` : `另有 ${lines.length - 6} 項`));
+  }
 
   function populateSmartScheduleScopes() {
     const sel = $("ss-scope");
@@ -1943,10 +2171,12 @@
         const course = task.course_id ? courseById.get(task.course_id) : null;
         const p = course ? getPalette(course.schedule?.color) : palette[0];
         const row = element("div", undefined, `ss-task-row${task.checked ? "" : " is-unchecked"}`);
+        row.dataset.taskId = task.id;
 
         const check = element("input", undefined, "ss-task-check");
         check.type = "checkbox";
         check.checked = Boolean(task.checked);
+        check.setAttribute("aria-label", english() ? `Include ${task.title}` : `加入「${task.title}」`);
         check.addEventListener("change", () => {
           task.checked = check.checked;
           row.classList.toggle("is-unchecked", !task.checked);
@@ -1975,7 +2205,16 @@
         dateIn.type = "date";
         dateIn.value = task.date;
         dateIn.setAttribute("aria-label", english() ? "Task date" : "任務日期");
-        dateIn.addEventListener("change", () => { task.date = dateIn.value; });
+        // On blur, not on every keystroke, so typing a date is not interrupted by regrouping.
+        dateIn.addEventListener("blur", () => {
+          if (dateIn.value === task.date) return;
+          if (!isValidIso(dateIn.value)) {
+            dateIn.value = task.date;
+            return;
+          }
+          task.date = dateIn.value;
+          window.setTimeout(() => renderSmartSchedulePreview($("ss-preview-meta")?.textContent || ""));
+        });
 
         const timeIn = element("input", undefined, "ss-task-time-in");
         timeIn.type = "time";
@@ -2004,7 +2243,8 @@
     if (!btn) return;
     const scope = $("ss-scope")?.value;
     const count = customEvents.filter(
-      e => e.source === "smart_schedule" && (!scope || scope === "all" || e.course_id === scope)
+      e => e.source === "smart_schedule" && !e.completed && e.updated_at === e.created_at
+        && (!scope || scope === "all" || e.course_id === scope)
     ).length;
     btn.hidden = count === 0;
     btn.disabled = count === 0;
@@ -2020,6 +2260,9 @@
     $("ss-status").textContent = "";
     smartPlanBatchId = "";
     smartPlanTasks = [];
+    smartPlanResult = null;
+    renderSmartSkipDays();
+    renderSmartWarnings();
     renderSmartSchedulePreview();
     syncSmartClearButton();
     $("smart-schedule-dialog").showModal();
@@ -2027,6 +2270,10 @@
 
   $("cal-toolbar-smart-btn")?.addEventListener("click", () => openSmartScheduleDialog(toLocalIso(new Date())));
   $("ss-scope")?.addEventListener("change", syncSmartClearButton);
+  for (const id of ["ss-scope", "ss-start-date", "ss-horizon", "ss-daily-limit", "ss-preferred-time", "ss-goal-deadlines",
+    "ss-goal-gaps", "ss-goal-projects", "ss-goal-weaknesses", "ss-replace-existing"]) {
+    $(id)?.addEventListener("change", markSmartPlanStale);
+  }
   $("ss-time-clear")?.addEventListener("click", () => {
     if ($("ss-preferred-time")) $("ss-preferred-time").value = "";
   });
@@ -2049,6 +2296,8 @@
         horizon_days: Number($("ss-horizon").value || 14),
         daily_limit: Number($("ss-daily-limit").value || 2),
         preferred_time: $("ss-preferred-time").value.trim(),
+        skip_weekdays: smartSkipDays,
+        replace_existing_smart: $("ss-replace-existing").checked,
         goals: {
           deadlines: $("ss-goal-deadlines").checked,
           material_gaps: $("ss-goal-gaps").checked,
@@ -2058,6 +2307,8 @@
         use_ai: $("ss-use-ai").checked
       });
       smartPlanBatchId = res.batch_id || "";
+      smartPlanResult = res;
+      renderSmartWarnings();
       smartPlanTasks = (res.tasks || []).map(t => ({ ...t, checked: true }));
       if (!smartPlanTasks.length) {
         status.textContent = english()
@@ -2073,6 +2324,7 @@
           : `共 ${smartPlanTasks.length} 項建議任務 · ${res.start_date} ～ ${res.end_date} · ${modeLabel}`;
         status.textContent = res.ai_note || "";
         renderSmartSchedulePreview(metaText);
+        ($("ss-warnings").hidden ? $("ss-preview-wrap") : $("ss-warnings")).scrollIntoView({ block: "start" });
       }
     } catch (error) {
       status.textContent = friendlyError(error);
@@ -2098,10 +2350,11 @@
           time: t.time || "",
           category: t.category || "todo",
           course_id: t.course_id || null,
-          notes: t.notes || ""
+          notes: t.notes || "",
+          task_key: t.task_key || ""
         }))
       });
-      const firstDate = selected[0]?.date;
+      const firstDate = selected.map(t => t.date).sort()[0];
       if (isValidIso(firstDate)) {
         selectedDate = firstDate;
         const dt = parseUtcDate(firstDate);
@@ -2124,6 +2377,14 @@
   $("ss-clear-btn")?.addEventListener("click", async () => {
     const btn = $("ss-clear-btn");
     const status = $("ss-status");
+    const confirmed = await window.biiboConfirm({
+      title: english() ? "Clear these smart tasks?" : "清除這些智慧排程？",
+      message: english()
+        ? "Tasks you completed or edited, and events you added, are kept."
+        : "你已完成或修改的排程，以及手動新增的事件都會保留。",
+      confirmLabel: english() ? "Clear" : "清除"
+    });
+    if (!confirmed) return;
     btn.disabled = true;
     try {
       const scope = $("ss-scope")?.value;
@@ -2131,9 +2392,10 @@
       const res = await parseJson(await api(`/api/schedule/smart${qs}`, { method: "DELETE" }), "/api/schedule/smart");
       await loadCoursesData();
       syncSmartClearButton();
+      const kept = Number(res.kept_count) || 0;
       status.textContent = english()
-        ? `Cleared ${res.deleted_count} smart-scheduled event(s).`
-        : `已清除 ${res.deleted_count} 筆智慧排程事件（手動事件已保留）。`;
+        ? `Cleared ${res.deleted_count} smart-scheduled event(s).${kept ? ` Kept ${kept} you completed or edited.` : ""}`
+        : `已清除 ${res.deleted_count} 筆智慧排程事件（手動事件已保留${kept ? `，另保留 ${kept} 筆你已完成或修改的排程` : ""}）。`;
     } catch (error) {
       status.textContent = friendlyError(error);
     } finally {
@@ -2152,6 +2414,16 @@
   }
   for (const tabBtn of document.querySelectorAll(".ce-tab")) {
     tabBtn.addEventListener("click", () => setEditorTab(tabBtn.dataset.ceTab));
+    tabBtn.addEventListener("keydown", event => {
+      const tabs = [...document.querySelectorAll(".ce-tab")].filter(el => !el.hidden);
+      const index = tabs.indexOf(tabBtn);
+      const next = { ArrowLeft: index - 1, ArrowRight: index + 1, Home: 0, End: tabs.length - 1 }[event.key];
+      if (next === undefined) return;
+      event.preventDefault();
+      const target = tabs[(next + tabs.length) % tabs.length];
+      setEditorTab(target.dataset.ceTab);
+      target.focus();
+    });
   }
   $("ce-add-stage")?.addEventListener("click", () => {
     editorStages.push({ name: "", official: false, material_count: 0 });
@@ -2172,20 +2444,7 @@
 
   $("ce-add-week")?.addEventListener("click", () => {
     const maxNum = editorWeeks.reduce((m, w) => Math.max(m, Number(w.week_number) || 0), 0);
-    const nextNum = maxNum + 1;
-    editorWeeks.push({
-      week_number: nextNum,
-      label: `Week ${nextNum}`,
-      title: "",
-      week_type: "lecture",
-      requires_material: true,
-      folder_id: null,
-      folder_name: null,
-      topics: [],
-      objectives: [],
-      milestone: "",
-      material_count: 0
-    });
+    editorWeeks.push(blankLectureWeek(maxNum + 1, ""));
     renderEditorWeeksList();
     const list = $("ce-weeks-list");
     const lastTitle = list?.querySelector(".ce-week-row:last-child .ce-week-title");
@@ -2203,21 +2462,26 @@
     lastTitle?.focus();
   });
 
+  window.mountTimelinePaste?.($("ce-timeline-paste"), found => {
+    const known = new Set(editorExams.map(ex => `${ex.title.trim().toLowerCase()}::${ex.written_date || ex.date || ""}`));
+    const added = found.filter(m => !known.has(`${m.title.toLowerCase()}::${m.date}`));
+    editorExams.push(...added.map(m => ({ title: m.title, date: m.date, week: null, notes: "" })));
+    renderEditorExamsList();
+    return added.length;
+  });
+
   $("ce-delete-course")?.addEventListener("click", async () => {
     if (!editorCourseId) return;
+    const course = coursesData.find(c => c.id === editorCourseId)
+      || { id: editorCourseId, course_title: $("ce-title")?.value || "" };
+    const isProj = editorWorkspaceType === "project";
     const btn = $("ce-delete-course");
-    if (!deleteArmed) {
-      deleteArmed = true;
-      btn.textContent = english() ? "Click again to confirm delete" : "再次點擊確認刪除（保留檔案）";
-      btn.classList.add("is-armed");
-      deleteConfirmTimer = window.setTimeout(resetDeleteArm, 4500);
-      return;
-    }
-    resetDeleteArm();
     btn.disabled = true;
     try {
-      await deleteCourse(editorCourseId);
+      const result = await window.biiboDeleteCourse(course, isProj);
+      if (!result) return;
       $("course-editor-dialog").close();
+      await afterCourseDeleted(course, result, isProj);
     } catch (error) {
       $("ce-status").textContent = friendlyError(error);
     } finally {
@@ -2295,6 +2559,18 @@
       setEditorTab("weeks");
       status.textContent = english() ? "Please keep at least one weekly unit with a title." : "請至少保留一個填寫標題的週次單元。";
       return;
+    }
+
+    const original = coursesData.find(c => c.id === editorCourseId);
+    if (isProj && original && !isProjectWorkspace(original) && original.weeks?.length) {
+      const confirmed = await window.biiboConfirm({
+        title: english() ? "Turn this course into a project?" : "要把這門課程改成專案嗎？",
+        message: english()
+          ? `Its ${original.weeks.length} weekly units will be removed. Files in the week folders move to the project's root folder.`
+          : `${original.weeks.length} 個每週單元會被移除，週次資料夾裡的檔案會移到專案根目錄。`,
+        confirmLabel: english() ? "Change to project" : "改成專案"
+      });
+      if (!confirmed) return;
     }
 
     saveBtn.disabled = true;
@@ -2438,6 +2714,12 @@
 
   $("cal-evt-delete")?.addEventListener("click", async () => {
     if (!editingEventId) return;
+    const confirmed = await window.biiboConfirm({
+      title: english() ? "Delete this event?" : "刪除這個事件？",
+      message: $("cal-evt-title").value.trim(),
+      confirmLabel: english() ? "Delete" : "刪除"
+    });
+    if (!confirmed) return;
     const btn = $("cal-evt-delete");
     btn.disabled = true;
     try {
@@ -2471,6 +2753,12 @@
     }
 
     loadCoursesData().then(() => {
+      const calendarId = new URLSearchParams(location.search).get("calendar");
+      if (calendarId) {
+        history.replaceState(history.state, "", location.pathname);
+        window.showCourseOnCalendar(calendarId).catch(report);
+        return;
+      }
       const editId = new URLSearchParams(location.search).get("edit");
       if (editId) {
         const target = coursesData.find(c => c.id === editId);
@@ -2497,6 +2785,8 @@
       }
       if ($("smart-schedule-dialog")?.open) {
         populateSmartScheduleScopes();
+        renderSmartSkipDays();
+        renderSmartWarnings();
         renderSmartSchedulePreview($("ss-preview-meta")?.textContent || "");
         syncSmartClearButton();
       }

@@ -190,6 +190,9 @@ function changed(): void {
   dirty = true;
   scheduleSave();
 }
+export function quizHistoryFiles(): string[] {
+  return [historyPath, weaknessPath];
+}
 export function waitForQuizSave(): Promise<void> {
   if (!dirty) return Promise.resolve();
   if (!timer) scheduleSave();
@@ -323,36 +326,6 @@ export function questionSummary(sessionId: string, questionId: string) {
     .join(' ')
     .slice(0, 300);
   return { text, docId: session.doc_id, courseId: session.course_id, page: q.source_page, searchText };
-}
-
-export function courseWeekSummary(courseId: string, docWeeks: Map<string, number>): string {
-  const stats = new Map<number, { count: number; tags: Set<string> }>();
-  for (const session of sessions) {
-    if (session.course_id !== courseId) continue;
-    const week = docWeeks.get(session.doc_id);
-    if (!week) continue;
-    for (const q of session.questions) if (!q.is_correct) {
-      const stat = stats.get(week) || { count: 0, tags: new Set<string>() };
-      stat.count++; stat.tags.add(compactText(q.concept_tag, 18)); stats.set(week, stat);
-    }
-  }
-  const summaries: string[] = [];
-  let remaining = 30;
-  for (const [week, stat] of [...stats].sort((a, b) => b[1].count - a[1].count)) {
-    const sep = summaries.length ? 2 : 0;
-    const prefix = `W${week}:${stat.count}`;
-    const avail = remaining - sep;
-    const tagBudget = Math.min(9, avail - prefix.length - 1);
-    if (tagBudget <= 0) break;
-    const tag = compactText([...stat.tags].join('/'), tagBudget);
-    if (!tag) break;
-    const entry = `${prefix} ${tag}`;
-    const entryBytes = Buffer.byteLength(entry, 'utf8');
-    if (sep + entryBytes > remaining) break;
-    summaries.push(entry);
-    remaining -= sep + entryBytes;
-  }
-  return summaries.join('; ');
 }
 
 /**
