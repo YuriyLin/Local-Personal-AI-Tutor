@@ -11,6 +11,7 @@ import {
   CourseSchedule,
   CourseWeekPlan,
   FolderRecord,
+  PersonalNoteRecord,
   WEEK_TYPES,
   WeekType,
   WorkspaceType,
@@ -20,6 +21,7 @@ import {
   store,
 } from './store.js';
 import { sanitizeLatexDelimiters } from './markdown.js';
+import { appendSections, mergeOverview } from './overviewNote.js';
 import { outlineSyllabus } from './syllabus.js';
 import {
   StudyHttpError,
@@ -437,10 +439,6 @@ export function detectScheduleFromSyllabusText(sourceText: string): {
   };
 }
 
-function formatTimestamp(d = new Date()): string {
-  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
-}
-
 function normalizeFolderKey(name: string): string {
   return name.toLowerCase().replace(/\s+/g, ' ').trim();
 }
@@ -580,7 +578,26 @@ function validateExamsInput(raw: unknown): CourseExamMilestone[] {
   return exams;
 }
 
-// Creates the pinned overview note or updates it. A note the user has edited is only ever appended to.
+/** The overview note as BIIBO would write it for this plan. */
+export function generateOverviewMarkdown(plan: Pick<CoursePlanRecord, 'id' | 'root_folder_id' | 'course_title' | 'summary' | 'weeks' | 'exams'> & Partial<CoursePlanRecord>): string {
+  const workspaceType = inferWorkspaceType(plan);
+  return sanitizeLatexDelimiters(
+    buildOverviewMarkdown({
+      course_title: plan.course_title,
+      summary: plan.summary,
+      workspace_type: workspaceType,
+      weeks: plan.weeks,
+      exams: plan.exams,
+      stages: workspaceType === 'project' ? collectCourseStagesSummary(plan.id, plan.root_folder_id) : undefined,
+    })
+  );
+}
+
+// 'merged': the user's text stayed and BIIBO's tables were replaced in place.
+// 'appended': the user had changed a table, so it stayed and the new version was added at the end.
+export type OverviewUpdateMode = 'created' | 'updated' | 'merged' | 'appended';
+
+// Creates the pinned overview note or updates it. In a note the user has edited, only the parts BIIBO wrote are replaced.
 export async function syncOverviewNote(params: {
   existingNoteId: string | null;
   courseTitle: string;
@@ -589,9 +606,7 @@ export async function syncOverviewNote(params: {
   weeks: CourseWeekPlan[];
   exams: CourseExamMilestone[];
   stages?: Array<{ name: string; official?: boolean; material_count?: number }>;
-  /** Title of the section appended to an edited course note. */
-  courseUpdateLabel?: string;
-}): Promise<{ noteId: string; docId: string; updateMode: 'created' | 'updated' | 'appended' }> {
+}): Promise<{ noteId: string; docId: string; updateMode: OverviewUpdateMode }> {
   const en = isEn();
   const wsType = params.workspaceType || 'course';
   const overviewMarkdown = sanitizeLatexDelimiters(
@@ -614,29 +629,17 @@ export async function syncOverviewNote(params: {
         : `課程總覽與時程 · ${params.courseTitle}`;
 
   const existingOverview = params.existingNoteId ? store.personalNotes.get(params.existingNoteId) : undefined;
-  let updateMode: 'created' | 'updated' | 'appended' = 'created';
+  const prevDoc = existingOverview && store.documents.get(existingOverview.document_id);
+  const edited = Boolean(existingOverview?.manually_edited && prevDoc);
+  let updateMode: OverviewUpdateMode = existingOverview ? 'updated' : 'created';
   let finalMarkdown = overviewMarkdown;
   let finalTitle = overviewTitle.slice(0, 160);
-  let keepManuallyEdited = false;
 
-  if (existingOverview) {
-    const prevDoc = store.documents.get(existingOverview.document_id);
-    if (existingOverview.manually_edited && prevDoc) {
-      const heading =
-        wsType === 'project'
-          ? en
-            ? `## Project Update (${formatTimestamp()})`
-            : `## 專案更新（${formatTimestamp()}）`
-          : en
-            ? `## ${params.courseUpdateLabel || 'Course Update'} (${formatTimestamp()})`
-            : `## ${params.courseUpdateLabel || '課綱調整'}（${formatTimestamp()}）`;
-      finalMarkdown = `${prevDoc.markdown.trimEnd()}\n\n---\n\n${heading}\n\n${overviewMarkdown}`;
-      finalTitle = prevDoc.name;
-      updateMode = 'appended';
-      keepManuallyEdited = true;
-    } else {
-      updateMode = 'updated';
-    }
+  if (existingOverview && prevDoc && edited) {
+    const merged = mergeOverview(prevDoc.markdown, overviewBaseline(existingOverview), overviewMarkdown);
+    finalMarkdown = appendSections(merged.markdown, merged.pending, en);
+    finalTitle = prevDoc.name;
+    updateMode = merged.pending.length ? 'appended' : 'merged';
   }
 
   const noteId = existingOverview?.id || uuidHex();
@@ -659,10 +662,18 @@ export async function syncOverviewNote(params: {
     document_id: docId,
     pinned: true,
     role: 'course_overview',
-    manually_edited: keepManuallyEdited,
+    manually_edited: edited,
+    ...(edited ? { generated_markdown: overviewMarkdown } : {}),
   });
 
   return { noteId, docId, updateMode };
+}
+
+/** What BIIBO last generated for an edited note. Notes edited before this was recorded use the text for the current plan. */
+export function overviewBaseline(note: PersonalNoteRecord): string {
+  if (note.generated_markdown) return note.generated_markdown;
+  const plan = [...store.coursePlans.values()].find((item) => item.overview_note_id === note.id);
+  return plan ? generateOverviewMarkdown(plan) : '';
 }
 
 export function countDocsInFolderSubtree(folderId: string): number {
@@ -1059,6 +1070,7 @@ export async function updateFullCourse(courseId: string, payload: CourseMutation
           if (existing.name !== desiredFolderName) {
             renamedFolders.push({ id: existing.id, from: existing.name, to: desiredFolderName });
             existing.name = desiredFolderName;
+            delete existing.custom_name;
           }
           folderName = existing.name;
         } else {
@@ -1076,6 +1088,7 @@ export async function updateFullCourse(courseId: string, payload: CourseMutation
           if (candidatePrevFolder.name !== desiredFolderName) {
             renamedFolders.push({ id: candidatePrevFolder.id, from: candidatePrevFolder.name, to: desiredFolderName });
             candidatePrevFolder.name = desiredFolderName;
+            delete candidatePrevFolder.custom_name;
           }
           folderName = candidatePrevFolder.name;
           assignedFolderIds.add(folderId);
@@ -1214,8 +1227,8 @@ export async function addCourseMilestone(courseId: string, input: EditableExamIn
     throw new StudyHttpError(422, en ? `A workspace can contain at most ${maxExams} milestones.` : `最多可包含 ${maxExams} 個里程碑。`);
   }
   const nextExams = [...plan.exams, validated[0]];
-  await savePlanWithOverview(plan, nextExams);
-  return { plan, milestone: validated[0] };
+  const overview = await savePlanWithOverview(plan, nextExams);
+  return { plan, milestone: validated[0], overview_update_mode: overview.updateMode };
 }
 
 export async function updateCourseMilestoneNotes(courseId: string, examIndex: number, rawNotes: unknown) {
@@ -1232,8 +1245,8 @@ export async function updateCourseMilestoneNotes(courseId: string, examIndex: nu
   }
   const cleanNotes = rawNotes.replace(/\r\n?/g, '\n').trim().slice(0, 300);
   const nextExams = plan.exams.map((ex, idx) => (idx === examIndex ? { ...ex, notes: cleanNotes } : ex));
-  await savePlanWithOverview(plan, nextExams);
-  return { plan, milestone: nextExams[examIndex] };
+  const overview = await savePlanWithOverview(plan, nextExams);
+  return { plan, milestone: nextExams[examIndex], overview_update_mode: overview.updateMode };
 }
 
 export async function ensureCourseOverviewNote(courseId: string) {

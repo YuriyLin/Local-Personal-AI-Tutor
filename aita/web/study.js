@@ -381,6 +381,29 @@
     });
   }
 
+  // Opens the overview note, and writes it again from the saved plan when it was deleted.
+  async function openOverviewNote(trigger) {
+    if (coursePlan.overview_document_id) {
+      await openDocument(coursePlan.overview_document_id);
+      return;
+    }
+    if (trigger) trigger.disabled = true;
+    try {
+      const res = await post(`/api/courses/${encodeURIComponent(coursePlan.id)}/overview`, {});
+      if (res.plan) coursePlan = res.plan;
+      await refreshDocuments();
+      if (res.document_id) await openDocument(res.document_id);
+      if (res.created) showBiiboToast(tr("已重新建立總覽筆記"), tr("內容依目前儲存的規劃產生。"));
+    } finally {
+      if (trigger) trigger.disabled = false;
+    }
+  }
+
+  // The user had changed a table in the overview note, so the new version was added below instead of replacing it.
+  window.notifyOverviewKept = (mode) => {
+    if (mode === "appended") showBiiboToast(tr("總覽筆記保留了你改過的表格"), tr("新版表格加在筆記末尾，請核對後刪除不需要的那份。"));
+  };
+
   function renderProjectOverviewCard(panel, content) {
     panel.hidden = false;
     const stages = Array.isArray(coursePlan.stages) ? coursePlan.stages : [];
@@ -428,25 +451,7 @@
     const body = element("div", undefined, "syllabus-body");
 
     const topRow = element("div", undefined, "syllabus-toolbar");
-    const overviewBtn = button(
-      `📄 ${tr("專案總覽")}`,
-      async () => {
-        if (coursePlan.overview_document_id) {
-          await openDocument(coursePlan.overview_document_id);
-          return;
-        }
-        overviewBtn.disabled = true;
-        try {
-          const res = await post(`/api/courses/${encodeURIComponent(coursePlan.id)}/overview`, {});
-          if (res.plan) coursePlan = res.plan;
-          await refreshDocuments();
-          if (res.document_id) await openDocument(res.document_id);
-        } finally {
-          overviewBtn.disabled = false;
-        }
-      },
-      "syllabus-link-btn"
-    );
+    const overviewBtn = button(tr("專案總覽"), () => openOverviewNote(overviewBtn), "syllabus-link-btn");
     topRow.append(overviewBtn);
     const milestoneBtn = button(
       `＋ ${tr("新增里程碑")}`,
@@ -588,14 +593,14 @@
     const body = element("div", undefined, "syllabus-body");
 
     const topRow = element("div", undefined, "syllabus-toolbar");
-    if (coursePlan.overview_document_id) {
-      const overviewBtn = button(
-        english() ? "Overview note" : "開啟課程總覽筆記",
-        () => openDocument(coursePlan.overview_document_id),
-        "syllabus-link-btn"
-      );
-      topRow.append(overviewBtn);
-    }
+    const overviewBtn = button(
+      coursePlan.overview_document_id
+        ? (english() ? "Overview note" : "開啟課程總覽筆記")
+        : (english() ? "Recreate overview note" : "重新建立總覽筆記"),
+      () => openOverviewNote(overviewBtn),
+      "syllabus-link-btn"
+    );
+    topRow.append(overviewBtn);
     if (coursePlan.root_folder_id) {
       topRow.append(button(tr("匯入這門課的教材"), () => openImportDialog("course", coursePlan.root_folder_id), "syllabus-link-btn"));
     }
@@ -739,7 +744,7 @@
         ? "No class this week."
         : "本週放假。";
       if (goBtn) {
-        goBtn.hidden = !coursePlan?.overview_document_id;
+        goBtn.hidden = false;
         goBtn.textContent = english() ? "Open course overview note" : "檢視課程總覽筆記";
       }
       if (uploadBtn) {
@@ -813,10 +818,8 @@
     const week = activePreviewWeek;
     const courseId = coursePlan.id || "";
     if ((week.week_type || "lecture") === "holiday") {
-      if (coursePlan?.overview_document_id) {
-        hideWeekPreviewBanner();
-        await openDocument(coursePlan.overview_document_id);
-      }
+      hideWeekPreviewBanner();
+      await openOverviewNote();
       return;
     }
 
@@ -1591,12 +1594,22 @@
       let summaryMsg;
       if (result.overview_update_mode === "appended") {
         summaryMsg = english()
-          ? `Planned ${unitCount} units, prepared ${folderTotal} lecture folders, and appended updates to your overview note.`
-          : `已規劃 ${unitCount} 個單元、整理 ${folderTotal} 堂授課分類，並在原有總覽筆記末尾附加更新。`;
+          ? `Planned ${unitCount} units, and prepared ${folderTotal} lecture folders. You had changed a table in the overview note, so it was kept and the new version was added at the end.`
+          : `已規劃 ${unitCount} 個單元、整理 ${folderTotal} 堂授課分類。你改過總覽筆記的表格，所以舊表保留，新版加在筆記末尾。`;
+      } else if (result.overview_update_mode === "merged") {
+        summaryMsg = english()
+          ? `Planned ${unitCount} units, prepared ${folderTotal} lecture folders, and updated the tables in your overview note. Your own text was kept.`
+          : `已規劃 ${unitCount} 個單元、整理 ${folderTotal} 堂授課分類，並更新總覽筆記的表格。你寫的內容都保留。`;
       } else {
         summaryMsg = english()
           ? `Planned ${unitCount} units, prepared ${folderTotal} lecture folders, and pinned your course overview note.`
           : `已規劃 ${unitCount} 個單元、整理 ${folderTotal} 堂授課分類，並置頂課程總覽筆記。`;
+      }
+      const renamedTotal = result.renamed_folders?.length || 0;
+      if (renamedTotal) {
+        summaryMsg += english()
+          ? ` ${renamedTotal} ${renamedTotal === 1 ? "folder was" : "folders were"} renamed to match the new topics.`
+          : `有 ${renamedTotal} 個資料夾已依新主題改名。`;
       }
       const fullSummary =
         summaryMsg +
@@ -2635,7 +2648,7 @@
     saveBtn.disabled = true;
     status.textContent = english() ? "Saving…" : "儲存中…";
     try {
-      await post(`/api/courses/${encodeURIComponent(coursePlan.id)}/milestones`, { title, date, notes });
+      const added = await post(`/api/courses/${encodeURIComponent(coursePlan.id)}/milestones`, { title, date, notes });
       $("project-milestone-dialog")?.close();
       await refreshDocuments();
       await refreshCoursePlan();
@@ -2643,6 +2656,7 @@
         english() ? "Milestone added" : "已新增專案里程碑",
         `${title} · ${date}`
       );
+      window.notifyOverviewKept(added.overview_update_mode);
     } catch (error) {
       status.textContent = friendlyError(error);
     } finally {

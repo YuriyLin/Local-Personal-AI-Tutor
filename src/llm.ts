@@ -13,6 +13,8 @@ export const LMSTUDIO_URL = (process.env.LMSTUDIO_URL || 'http://127.0.0.1:1234'
 export interface ChatMessage {
   role: 'system' | 'user' | 'assistant';
   content: string;
+  /** Base64 pictures. Only Ollama, Gemini, OpenAI and Claude requests send them. */
+  images?: Array<{ mime: string; data: string }>;
 }
 
 export interface ChatCompletionOptions {
@@ -681,7 +683,7 @@ async function runOllamaChat(
   }
   const payload: Record<string, unknown> = {
     model,
-    messages: opts.messages,
+    messages: opts.messages.map(({ images, ...message }) => images?.length ? { ...message, images: images.map((image) => image.data) } : message),
     stream: false,
     options: {
       num_ctx: numCtx,
@@ -773,7 +775,12 @@ async function runOpenAiCompatibleChat(params: {
   const isOpenAiReasoning = provider === 'openai' && /^(o[1-9]|gpt-5|gpt-6)(?:$|[.-])/i.test(model);
   const body: Record<string, unknown> = {
     model,
-    messages: preparedMessages,
+    messages: preparedMessages.map(({ images, ...message }) => images?.length
+      ? { ...message, content: [
+          { type: 'text', text: message.content },
+          ...images.map((image) => ({ type: 'image_url', image_url: { url: `data:${image.mime};base64,${image.data}` } })),
+        ] }
+      : message),
     ...(isOpenAiReasoning
       ? { max_completion_tokens: opts.maxTokens ?? 1600 }
       : { temperature: opts.temperature ?? 0.25, max_tokens: opts.maxTokens ?? 1600 }),
@@ -858,7 +865,7 @@ async function runGeminiChat(model: string, opts: ChatCompletionOptions): Promis
     .filter((m) => m.role !== 'system')
     .map((m) => ({
       role: m.role === 'assistant' ? 'model' : 'user',
-      parts: [{ text: m.content }],
+      parts: [{ text: m.content }, ...(m.images ?? []).map((image) => ({ inlineData: { mimeType: image.mime, data: image.data } }))],
     }));
 
   const config: Record<string, unknown> = {
@@ -950,7 +957,12 @@ async function runAnthropicChat(model: string, opts: ChatCompletionOptions): Pro
     .filter((m) => m.role !== 'system')
     .map((m) => ({
       role: m.role === 'assistant' ? 'assistant' : 'user',
-      content: m.content,
+      content: m.images?.length
+        ? [
+            ...m.images.map((image) => ({ type: 'image', source: { type: 'base64', media_type: image.mime, data: image.data } })),
+            { type: 'text', text: m.content },
+          ]
+        : m.content,
     }));
 
   const body: Record<string, unknown> = {

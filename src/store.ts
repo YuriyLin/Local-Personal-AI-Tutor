@@ -125,6 +125,8 @@ export interface Preferences {
   cli_options?: Partial<Record<CliProvider, CliOptions>>;
   runtime?: import('./runtime.js').RuntimeSettings;
   mineru_url?: string;
+  /** Shows how the tutor understood the student above each hint. On unless set to false. */
+  show_learning_card?: boolean;
 }
 
 export interface FolderRecord {
@@ -132,6 +134,8 @@ export interface FolderRecord {
   name: string;
   parent_id: string | null;
   official?: boolean;
+  /** The user named this folder, so a new syllabus does not rename it. */
+  custom_name?: boolean;
 }
 
 export interface DocumentInfoRecord {
@@ -148,6 +152,8 @@ export interface PersonalNoteRecord {
   pinned?: boolean;
   role?: 'course_overview' | 'general';
   manually_edited?: boolean;
+  /** For an edited overview note: the text BIIBO last generated, so an update replaces only those parts. */
+  generated_markdown?: string;
 }
 
 export const WEEK_TYPES = ['lecture', 'holiday', 'exam', 'activity'] as const;
@@ -646,6 +652,7 @@ export function loadStore(): boolean {
             name: f.name,
             parent_id: typeof f.parent_id === 'string' ? f.parent_id : null,
             ...(typeof f.official === 'boolean' ? { official: f.official } : {}),
+            ...(f.custom_name === true ? { custom_name: true } : {}),
           });
         }
       }
@@ -726,6 +733,7 @@ export function loadStore(): boolean {
             pinned: Boolean(n.pinned),
             role: n.role === 'course_overview' ? 'course_overview' : 'general',
             manually_edited: Boolean(n.manually_edited),
+            ...(typeof n.generated_markdown === 'string' ? { generated_markdown: n.generated_markdown } : {}),
           });
         }
       }
@@ -773,6 +781,7 @@ export function loadStore(): boolean {
         cli_options: cliOptions,
         runtime: readRuntime(s.runtime) || undefined,
         ...(normalizedMineru ? { mineru_url: normalizedMineru } : {}),
+        show_learning_card: s.show_learning_card !== false,
       };
     }
 

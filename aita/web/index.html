@@ -337,7 +337,18 @@
           <div class="ask-input-shell">
             <label for="question" class="visually-hidden">你的問題</label>
             <textarea id="question" name="question" required maxlength="1450" rows="3" placeholder="例如：為什麼驗證集不能用來估計填補值？"></textarea>
+            <div id="ask-image" class="ask-image" hidden>
+              <img id="ask-image-preview" alt="準備送出的圖片">
+              <span id="ask-image-name"></span>
+              <button type="button" id="ask-image-remove">移除圖片</button>
+            </div>
             <div class="ask-footer">
+              <input type="file" id="ask-image-file" accept="image/png,image/jpeg,image/webp" aria-label="選擇圖片檔案" hidden>
+              <button type="button" id="ask-image-pick" class="ask-image-pick" aria-label="加入圖片" title="加入圖片，也可以在輸入框直接貼上">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="3" y="4" width="18" height="16" rx="2.5"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="M21 16l-5-5L6 20"/>
+                </svg>
+              </button>
               <div class="mode-wrap">
                 <label for="mode" class="visually-hidden">教學方式</label>
                 <select id="mode" aria-label="教學方式"><option value="hint">先給提示</option><option value="concept">解釋概念</option><option value="debug">協助除錯</option><option value="ask">直接提問 / Ask</option></select>
@@ -704,6 +715,7 @@
           <select id="response-language"><option value="zh-Hant">繁體中文</option><option value="en">English</option></select>
         </div>
       </div>
+      <label class="checkbox-row"><input id="show-learning-card" type="checkbox" checked> <span>在提示上方顯示解題歷程卡</span></label>
       <details id="mineru-settings-section" class="settings-section runtime-settings-box mineru-settings-section">
         <summary class="runtime-summary mineru-summary"><span>MinerU 文件解析與圖片 OCR</span><span class="settings-optional-tag">選用</span></summary>
         <div class="mineru-settings-body">

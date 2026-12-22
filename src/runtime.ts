@@ -124,8 +124,8 @@ export function readRuntime(value: unknown): RuntimeSettings | null {
 export async function modelCapabilities(
   provider: ModelProvider,
   model: string
-): Promise<{ context_limit: number | null; can_chat: boolean | null; can_disable_thinking: boolean | null }> {
-  const unknown = { context_limit: null, can_chat: null, can_disable_thinking: null };
+): Promise<{ context_limit: number | null; can_chat: boolean | null; can_disable_thinking: boolean | null; can_see: boolean | null }> {
+  const unknown = { context_limit: null, can_chat: null, can_disable_thinking: null, can_see: null };
   if (provider !== 'ollama') return unknown;
   try {
     const base = ollamaUrl();
@@ -157,7 +157,7 @@ export async function modelCapabilities(
         : null;
     const values = data.thinking?.values;
     const can_disable_thinking = Array.isArray(values) ? values.includes(false) : null;
-    return { context_limit, can_chat, can_disable_thinking };
+    return { context_limit, can_chat, can_disable_thinking, can_see: capabilities ? capabilities.includes('vision') : null };
   } catch {
     return unknown;
   }

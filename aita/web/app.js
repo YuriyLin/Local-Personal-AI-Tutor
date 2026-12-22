@@ -427,18 +427,16 @@ function createMascotVideo(src, poster, altLabel) {
 const tierBadgeLabels = {
   1: "Tier 1 · 方向引導",
   2: "Tier 2 · 方法建議",
-  3: "Tier 3 · 少量程式碼"
+  3: "Tier 3 · 關鍵範例"
 };
 
 let askInFlight = false;
 
 function setAskControlsDisabled(disabled) {
   if ($("send")) $("send").disabled = disabled;
+  for (const id of ["ask-image-pick", "ask-image-remove"]) if ($(id)) $(id).disabled = disabled;
   if ($("chats")) $("chats").disabled = disabled;
   if ($("new-chat")) $("new-chat").disabled = disabled;
-  for (const btn of document.querySelectorAll(".tier-escalate-btn")) {
-    btn.disabled = disabled;
-  }
 }
 
 async function copyPlainText(text) {
@@ -604,6 +602,103 @@ function splitWarning(warning) {
   return { details, visible: rest.replace(/\s{2,}/g, " ").trim() };
 }
 
+const tierReasonLabels = {
+  new_problem: "新的問題，從方向引導開始",
+  still_stuck: "你還卡在同一題，提示更具體一級",
+  max_tier: "已是最具體的提示，換個角度再試",
+  progressing: "你有進展，維持目前層級",
+  solved: "你說已經解決，維持目前層級",
+  wants_answer: "先試一小步，再給更具體的提示",
+  asking: "你在釐清提示，維持目前層級",
+  no_evidence: "還看不出你是否卡住，維持目前層級",
+  no_previous_hint: "上一則沒有給出提示，維持目前層級",
+  assessment_unavailable: "這次無法判讀對話，維持目前層級"
+};
+
+// Shows what the tutor understood from the dialogue, so the student can see why the tier changed and fix a wrong reading.
+function createLearningCard(turn, editable) {
+  const learner = turn.learner_state;
+  const decision = turn.tier_decision;
+  if (!learner && !decision) return null;
+  const card = element("section", undefined, "learning-card");
+  const title = element("h4", tr("解題歷程"), "learning-card-title");
+  title.id = `learning-card-${turn.turn_id}`;
+  card.setAttribute("aria-labelledby", title.id);
+  card.append(title);
+  if (decision) {
+    const step = element("p", undefined, "learning-card-tier");
+    const change = decision.action === "advance" ? `Tier ${decision.previous_tier} → ${decision.tier}` : `Tier ${decision.tier}`;
+    step.append(element("strong", change), document.createTextNode(` · ${tr(tierReasonLabels[decision.reason] || "維持目前層級")}`));
+    // The quote is checked against the message on the server, so these are the student's own words.
+    if (decision.action === "advance" && learner?.evidence_quote) step.append(element("q", learner.evidence_quote));
+    card.append(step);
+  }
+  const list = element("dl");
+  const idea = element("dd", learner?.student_idea || tr("你還沒說自己的想法"));
+  if (!learner?.student_idea) idea.className = "learning-card-empty";
+  list.append(element("dt", tr("你的想法")), idea);
+  if (learner?.tried?.length) {
+    const tried = element("dd");
+    const items = element("ul");
+    items.append(...learner.tried.map(item => element("li", item)));
+    tried.append(items);
+    list.append(element("dt", tr("試過的方法")), tried);
+  }
+  if (learner?.stuck_on) list.append(element("dt", tr("目前卡在")), element("dd", learner.stuck_on));
+  card.append(list);
+  if (turn.idea_correction) card.append(element("p", tr("已依你的更正，下一則提示會採用。"), "learning-card-note"));
+  if (editable && turn.turn_id) card.append(createIdeaEditor(turn));
+  return card;
+}
+
+function createIdeaEditor(turn) {
+  const wrap = element("div", undefined, "learning-card-edit");
+  const open = element("button", tr(turn.learner_state?.student_idea ? "這裡不對" : "補上我的想法"), "learning-card-btn");
+  open.type = "button";
+  const form = element("form", undefined, "learning-card-form");
+  form.hidden = true;
+  const id = `idea-${turn.turn_id}`;
+  const label = element("label", tr("你真正的想法"));
+  label.htmlFor = id;
+  const input = element("textarea");
+  input.id = id;
+  input.rows = 2;
+  input.maxLength = 200;
+  input.required = true;
+  input.value = turn.learner_state?.student_idea || "";
+  const status = element("p", undefined, "learning-card-status");
+  status.setAttribute("role", "status");
+  const save = element("button", tr("儲存更正"), "learning-card-btn");
+  save.type = "submit";
+  const close = () => { form.hidden = true; open.hidden = false; open.focus(); };
+  const cancel = element("button", tr("取消"), "learning-card-btn");
+  cancel.type = "button";
+  cancel.addEventListener("click", close);
+  open.addEventListener("click", () => { form.hidden = false; open.hidden = true; input.focus(); });
+  form.addEventListener("keydown", e => { if (e.key === "Escape") { e.stopPropagation(); close(); } });
+  form.addEventListener("submit", async e => {
+    e.preventDefault();
+    const idea = input.value.trim();
+    if (!idea || save.disabled) return;
+    save.disabled = true;
+    try {
+      const saved = await parseJson(await api(`/api/turns/${turn.turn_id}/idea`, { method: "PUT", ...json({ idea }) }), "/api/turns");
+      Object.assign(turn, { idea_correction: saved.idea_correction, learner_state: saved.learner_state });
+      const next = createLearningCard(turn, true);
+      wrap.closest(".learning-card").replaceWith(next);
+      next.querySelector(".learning-card-btn")?.focus();
+    } catch (error) {
+      status.textContent = friendlyError(error, "無法儲存更正，請稍後再試。");
+      save.disabled = false;
+    }
+  });
+  const actions = element("div", undefined, "learning-card-actions");
+  actions.append(save, cancel);
+  form.append(label, input, actions, status);
+  wrap.append(open, form);
+  return wrap;
+}
+
 function showTurns() {
   const area = $("turns");
   area.replaceChildren();
@@ -643,6 +738,7 @@ function showTurns() {
     const w = element("div", undefined, "turn");
     const userBox = element("div", undefined, "turn-user");
     userBox.append(element("h3", tr("你")), element("p", turn.question));
+    if (turn.image?.id) userBox.append(createTurnImage(turn.image));
     const tutorBox = element("div", undefined, "turn-tutor");
     const tutorHead = createTutorHead();
     if (isGuidedTurn && hintTier && tierBadgeLabels[hintTier]) {
@@ -651,7 +747,8 @@ function showTurns() {
     const answer = element("div", undefined, "turn-answer");
     answer.innerHTML = turn.html;
     enhanceTurnAnswer(answer);
-    tutorBox.append(tutorHead, answer);
+    const card = isGuidedTurn && state.showLearningCard !== false ? createLearningCard(turn, isLatestInChain) : null;
+    tutorBox.append(tutorHead, ...(card ? [card] : []), answer);
     if (turn.citations?.length) {
       const sources = element("div", undefined, "sources");
       for (const c of turn.citations) {
@@ -728,25 +825,6 @@ function showTurns() {
     const note = warning.visible.replace(scopeFault, "").trim();
     if (note) tutorBox.append(element("p", tr(note), "turn-caveat"));
     if (warning.visible.includes(scopeFault)) tutorBox.append(element("p", scopeFault, "alert"));
-    if (isLatestInChain && hintTier) {
-      const bar = element("div", undefined, "tier-escalation-bar");
-      if (hintTier === 1) {
-        const escalateBtn = element("button", tr("需要更多提示 → Tier 2 方法建議"), "tier-escalate-btn");
-        escalateBtn.type = "button";
-        escalateBtn.disabled = askInFlight;
-        escalateBtn.addEventListener("click", () => { requestNextHintTier(turn); });
-        bar.append(escalateBtn);
-      } else if (hintTier === 2) {
-        const escalateBtn = element("button", tr("需要程式片段 → Tier 3 少量範例"), "tier-escalate-btn");
-        escalateBtn.type = "button";
-        escalateBtn.disabled = askInFlight;
-        escalateBtn.addEventListener("click", () => { requestNextHintTier(turn); });
-        bar.append(escalateBtn);
-      } else if (hintTier === 3) {
-        bar.append(element("span", tr("已達最高提示層級 (Tier 3)"), "tier-max-label"));
-      }
-      tutorBox.append(bar);
-    }
     w.append(userBox, tutorBox, turnLogLine(turn));
     area.append(w);
   }
@@ -784,12 +862,102 @@ $("chats").addEventListener("change",() => changeChat($("chats").value).catch(re
 $("new-chat").addEventListener("click",() => changeChat("").catch(report));
 $("clear-selection").addEventListener("click",() => setSelection(""));
 
-function mountPendingTurn(questionText) {
+// One picture can go with a question: chosen as a file or pasted into the text box.
+const MAX_IMAGE_EDGE = 1600;
+const MAX_IMAGE_CHARS = 4_000_000;
+let pendingImage = "";
+
+function setPendingImage(dataUrl, name = "") {
+  pendingImage = dataUrl;
+  $("ask-image").hidden = !dataUrl;
+  $("ask-image-name").textContent = name;
+  if (dataUrl) $("ask-image-preview").src = dataUrl;
+  else $("ask-image-preview").removeAttribute("src");
+}
+
+async function attachImage(file) {
+  $("chat-status").textContent = "";
+  let bitmap;
+  try { bitmap = await createImageBitmap(file); }
+  catch { $("chat-status").textContent = tr("無法開啟這張圖片，請使用 PNG、JPEG 或 WebP。"); return; }
+  // Drawing it again limits the size and drops metadata such as the location of a photo.
+  const scale = Math.min(1, MAX_IMAGE_EDGE / Math.max(bitmap.width, bitmap.height));
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+  canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+  const context = canvas.getContext("2d");
+  context.fillStyle = "#fff";
+  context.fillRect(0, 0, canvas.width, canvas.height);
+  context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  bitmap.close();
+  let dataUrl = canvas.toDataURL("image/png");
+  if (dataUrl.length > MAX_IMAGE_CHARS) dataUrl = canvas.toDataURL("image/jpeg", 0.88);
+  if (dataUrl.length > MAX_IMAGE_CHARS) { $("chat-status").textContent = tr("圖片太大，請裁切後再試。"); return; }
+  setPendingImage(dataUrl, file.name && file.name !== "image.png" ? file.name : tr("貼上的圖片"));
+  $("chat-status").textContent = tr("已加入圖片，請輸入想問的問題。");
+  $("question").focus();
+}
+
+$("ask-image-pick").addEventListener("click", () => $("ask-image-file").click());
+$("ask-image-file").addEventListener("change", event => {
+  const file = event.target.files[0];
+  event.target.value = "";
+  if (file) attachImage(file).catch(report);
+});
+$("ask-image-remove").addEventListener("click", () => {
+  setPendingImage("");
+  $("chat-status").textContent = "";
+  $("question").focus();
+});
+$("question").addEventListener("paste", event => {
+  // Text copied from Word or Excel also carries a picture of itself; keep pasting that as text.
+  if (event.clipboardData.types.includes("text/plain")) return;
+  const file = [...event.clipboardData.files].find(item => item.type.startsWith("image/"));
+  if (!file) return;
+  event.preventDefault();
+  attachImage(file).catch(report);
+});
+
+// The student can check what the tutor read, because a wrong reading leads to a wrong hint.
+function createTurnImage(image) {
+  const box = element("div", undefined, "turn-image");
+  const link = element("a");
+  link.href = `/api/attachments/${encodeURIComponent(image.id)}`;
+  link.target = "_blank";
+  link.rel = "noopener";
+  const picture = element("img");
+  picture.src = link.href;
+  picture.alt = image.note?.kind ? `${tr("附上的圖片")}：${image.note.kind}` : tr("附上的圖片");
+  link.append(picture);
+  box.append(link);
+  if (image.note) {
+    const details = element("details");
+    details.append(element("summary", tr("助教從圖片讀到的內容")));
+    if (image.note.observations?.length) {
+      const list = element("ul");
+      list.append(...image.note.observations.map(item => element("li", item)));
+      details.append(list);
+    }
+    if (image.note.text) details.append(element("p", `${tr("圖中文字")}：${image.note.text}`));
+    if (image.note.unclear) details.append(element("p", `${tr("看不清楚")}：${image.note.unclear}`));
+    details.append(element("p", tr("若有讀錯，請在下一則訊息說明。")));
+    box.append(details);
+  }
+  return box;
+}
+
+function mountPendingTurn(questionText, image = "") {
   const area = $("turns");
   area.querySelector(".empty-chat-card")?.remove();
   const pending = element("div", undefined, "turn turn-pending");
   const userBox = element("div", undefined, "turn-user");
   userBox.append(element("h3", tr("你")), element("p", questionText));
+  if (image) {
+    const picture = element("img", undefined, "turn-image-pending");
+    picture.src = image;
+    picture.alt = tr("附上的圖片");
+    userBox.append(picture);
+  }
   const tutorBox = element("div", undefined, "turn-tutor");
   const tutorHead = createTutorHead();
   const stages = element("div", undefined, "thinking-stages");
@@ -800,7 +968,7 @@ function mountPendingTurn(questionText) {
   const dots = element("span", undefined, "thinking-dots");
   dots.setAttribute("aria-hidden", "true");
   dots.append(element("span"), element("span"), element("span"));
-  const stageLabel = element("span", tr("正在檢索教材…"), "thinking-stage-label");
+  const stageLabel = element("span", tr(image ? "正在讀取圖片…" : "正在檢索教材…"), "thinking-stage-label");
   stageBody.append(dots, stageLabel);
   stages.append(mascotFrame, stageBody);
   tutorBox.append(tutorHead, stages);
@@ -817,81 +985,25 @@ function clearQuizQuestion() {
 window.clearQuizQuestion = clearQuizQuestion;
 $("quiz-question-clear")?.addEventListener("click", clearQuizQuestion);
 
-function formatEscalationQuestion(sourceTurn) {
-  const currentTier = [1, 2, 3].includes(Number(sourceTurn?.hint_tier)) ? Number(sourceTurn.hint_tier) : 1;
-  const nextTier = Math.min(3, currentTier + 1);
-  if (nextTier === 2) {
-    return tr("想看更具體的方法與排查步驟（Tier 2）");
-  }
-  return tr("請提供少量關鍵程式碼骨架提示（Tier 3）");
-}
-
-async function requestNextHintTier(sourceTurn) {
-  if (!sourceTurn || askInFlight) return;
-  askInFlight = true;
-  const displayQuestion = formatEscalationQuestion(sourceTurn);
-  if ($("chat-status")) $("chat-status").textContent = tr("正在檢索教材…");
-  setAskControlsDisabled(true);
-  const { pending, stageLabel } = mountPendingTurn(displayQuestion);
-  const stageTimers = [
-    window.setTimeout(() => {
-      stageLabel.textContent = tr("正在思考回覆…");
-      if ($("chat-status")) $("chat-status").textContent = tr("正在思考回覆…");
-    }, 650),
-    window.setTimeout(() => {
-      stageLabel.textContent = tr("正在整理來源與引用…");
-      if ($("chat-status")) $("chat-status").textContent = tr("正在整理來源與引用…");
-    }, 2200)
-  ];
-  let replied = false;
-  try {
-    const reply = await post("/api/ask", {
-      question: displayQuestion,
-      conversation_id: state.conversation || null,
-      scope: sourceTurn.scope ?? null,
-      course_id: sourceTurn.course_id ?? ($("search-scope")?.value === "course" ? ($("active-course")?.value || null) : null),
-      mode: sourceTurn.mode,
-      escalate_from_turn_id: sourceTurn.turn_id
-    });
-    replied = true;
-    state.conversation = reply.conversation_id || state.conversation;
-    state.turns.push(reply);
-    showTurns();
-    await refreshChats();
-    if ($("chat-status")) {
-      $("chat-status").textContent = reply.status === "error" ? tr("保留問題，可再次送出。") : "";
-    }
-  } catch (error) {
-    if ($("chat-status")) {
-      $("chat-status").textContent = friendlyError(error, "無法送出提問，請確認本地模型服務正常後再試。");
-    }
-  } finally {
-    for (const id of stageTimers) window.clearTimeout(id);
-    pending?.remove();
-    askInFlight = false;
-    if (!replied) showTurns();
-    setAskControlsDisabled(false);
-  }
-}
-window.requestNextHintTier = requestNextHintTier;
-
 bindForm("ask",async () => {
   if (askInFlight) return;
   const questionText = $("question").value.trim();
   if (!questionText) return;
   askInFlight = true;
-  $("chat-status").textContent = tr("正在檢索教材…");
+  const image = pendingImage;
+  const readingTime = image ? 5000 : 0;
+  $("chat-status").textContent = tr(image ? "正在讀取圖片…" : "正在檢索教材…");
   setAskControlsDisabled(true);
-  const { pending, stageLabel } = mountPendingTurn(questionText);
+  const { pending, stageLabel } = mountPendingTurn(questionText, image);
   const stageTimers = [
     window.setTimeout(() => {
       stageLabel.textContent = tr("正在思考回覆…");
       $("chat-status").textContent = tr("正在思考回覆…");
-    }, 650),
+    }, readingTime + 650),
     window.setTimeout(() => {
       stageLabel.textContent = tr("正在整理來源與引用…");
       $("chat-status").textContent = tr("正在整理來源與引用…");
-    }, 2200)
+    }, readingTime + 2200)
   ];
   let replied = false;
   try {
@@ -900,7 +1012,8 @@ bindForm("ask",async () => {
     const reply = await post("/api/ask",{
       question:questionText,conversation_id:state.conversation||null,
       scope:quizQuestion ? null : state.selected||null,course_id:courseId,mode:$("mode").value,
-      quiz_question:quizQuestion ? { session_id: quizQuestion.session_id, q_id: quizQuestion.q_id } : null
+      quiz_question:quizQuestion ? { session_id: quizQuestion.session_id, q_id: quizQuestion.q_id } : null,
+      ...(image ? { image } : {})
     });
     if (courseId && reply.course_id !== courseId) {
       reply.warning = [reply.warning, tr("伺服器未確認課程檢索範圍，請重新啟動後端。")].filter(Boolean).join(" ");
@@ -912,6 +1025,7 @@ bindForm("ask",async () => {
     if (reply.status !== "error") {
       $("question").value = "";
       setSelection("");
+      setPendingImage("");
     }
     showTurns();
     await refreshChats();
@@ -1527,6 +1641,8 @@ async function loadPreferences() {
   state.modelName = p.model;
   state.modelReliabilityCautions = p.model_reliability_cautions || {};
   state.embeddingModel = p.embedding_model;
+  state.showLearningCard = p.show_learning_card !== false;
+  if ($("show-learning-card")) $("show-learning-card").checked = state.showLearningCard;
   state.mineruUrl = p.mineru_url || "";
   state.defaultMineruUrl = p.default_mineru_url || "http://127.0.0.1:8000";
   state.effectiveMineruUrl = p.effective_mineru_url || state.defaultMineruUrl;
@@ -2127,6 +2243,7 @@ bindForm("settings-form", async () => {
       cli_options: readDraftCliOptions(),
       retriever: $("retriever").value,
       language: $("response-language").value,
+      show_learning_card: $("show-learning-card").checked,
       mineru_url: ($("mineru-url")?.value || "").trim(),
       runtime: {
         mode: runtimeState.mode,
@@ -2144,6 +2261,8 @@ bindForm("settings-form", async () => {
   state.defaultMineruUrl = saved.default_mineru_url || state.defaultMineruUrl;
   state.effectiveMineruUrl = saved.effective_mineru_url || state.defaultMineruUrl;
   savedCliOptions = saved.cli_options || {};
+  state.showLearningCard = saved.show_learning_card !== false;
+  showTurns();
   $("mode").value = mode;
   $("settings-dialog").close();
   checkModelStatus();
@@ -2255,6 +2374,7 @@ async function previewRecord(item, kind, trigger) {
     } else if (result.length) {
       view.replaceChildren(...result.flatMap(turn => [
         previewMessage(tr("你"), turn.question_html, turn.question, "you"),
+        ...(turn.image?.id ? [createTurnImage(turn.image)] : []),
         previewMessage(tr("BIIBO 助教"), turn.html, turn.answer, "tutor"),
         turnLogLine(turn),
       ]));

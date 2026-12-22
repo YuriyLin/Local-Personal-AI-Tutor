@@ -339,7 +339,7 @@ export function buildDocumentContext(
 // Feature 1: Syllabus Upload -> 3-Stage AI Initial Planning
 // ============================================================
 
-function weekTypeLabel(weekType: WeekType, en: boolean): string {
+export function weekTypeLabel(weekType: WeekType, en: boolean): string {
   if (weekType === 'holiday') return en ? 'Holiday' : '放假';
   if (weekType === 'exam') return en ? 'Exam' : '考試';
   if (weekType === 'activity') return en ? 'Activity' : '評量／活動';
@@ -1131,6 +1131,23 @@ export async function generateSyllabusPlan(params: {
       .map((folder) => [normalizeFolderKey(folder.name), folder])
   );
   const assignedFolders = new Set<string>();
+  const renames: Array<{ folder: FolderRecord; to: string }> = [];
+
+  // A topic that moved to another week keeps its folder, so its files stay with the topic. Repeated titles are matched by week only.
+  const onlyOne = <T extends { title: string }>(items: T[], title: string) => {
+    const same = items.filter((item) => item.title === title);
+    return same.length === 1 ? same[0] : undefined;
+  };
+  const movedWeeks = new Map<number, CourseWeekPlan>();
+  for (const unit of plannedUnits) {
+    const from = unit.requires_material && onlyOne(plannedUnits, unit.title) && onlyOne(previous?.weeks ?? [], unit.title);
+    if (from && from.folder_id) movedWeeks.set(unit.week_number, from);
+  }
+  const movedFolders = new Set([...movedWeeks.values()].map((week) => week.folder_id));
+  const folderSource = (weekNumber: number): CourseWeekPlan | undefined => {
+    const sameWeek = priorWeeks.get(weekNumber);
+    return movedWeeks.get(weekNumber) ?? (sameWeek && !movedFolders.has(sameWeek.folder_id) ? sameWeek : undefined);
+  };
 
   const weeks: CourseWeekPlan[] = [];
   for (const unit of plannedUnits) {
@@ -1142,15 +1159,22 @@ export async function generateSyllabusPlan(params: {
 
     if (unit.requires_material) {
       const folderName = `${unit.label} ${unit.title}`.trim().slice(0, 80);
-      const previousFolderId = prior?.folder_id;
+      const source = folderSource(unit.week_number);
+      const previousFolderId = source?.folder_id;
+      const sameName = childFoldersByName.get(normalizeFolderKey(folderName));
       const existing =
         (previousFolderId && !reservedFolders.has(previousFolderId) ? store.folders.get(previousFolderId) : undefined) ||
-        childFoldersByName.get(normalizeFolderKey(folderName));
+        (sameName && !movedFolders.has(sameName.id) ? sameName : undefined);
 
       if (existing && !assignedFolders.has(existing.id)) {
         folderId = existing.id;
         finalFolderName = existing.name;
         reusedFolders.push(existing.name);
+        // Only a name BIIBO gave follows the new topic.
+        const generatedName = source && `${source.label} ${source.title}`.trim().slice(0, 80);
+        if (existing.id === previousFolderId && !existing.custom_name && existing.name === generatedName && existing.name !== folderName) {
+          renames.push({ folder: existing, to: folderName });
+        }
       } else {
         folderId = uuidHex();
         finalFolderName = folderName;
@@ -1160,7 +1184,7 @@ export async function generateSyllabusPlan(params: {
       assignedFolders.add(folderId);
     } else {
       skippedNonMaterialWeeks++;
-      const priorId = prior?.folder_id;
+      const priorId = folderSource(unit.week_number)?.folder_id;
       const existing = priorId && !reservedFolders.has(priorId) && store.folders.get(priorId);
       if (existing && !assignedFolders.has(existing.id)) {
         folderId = existing.id;
@@ -1189,6 +1213,16 @@ export async function generateSyllabusPlan(params: {
     });
   }
 
+  // Two folders of the course must not end up with the same name.
+  const finalNames = new Map([...childFoldersByName.values(), ...newFolders].map((folder) => [folder.id, folder.name]));
+  for (const { folder, to } of renames) finalNames.set(folder.id, to);
+  const renamedFolders = renames.filter(({ folder, to }) =>
+    [...finalNames].every(([id, name]) => id === folder.id || normalizeFolderKey(name) !== normalizeFolderKey(to)));
+  for (const { folder, to } of renamedFolders) {
+    const week = weeks.find((item) => item.folder_id === folder.id);
+    if (week) week.folder_name = to;
+  }
+
   const milestoneMerge = previous ? mergeMilestones(previous.exams || [], exams) : null;
   if (milestoneMerge) {
     // A milestone may still point at a week that only an earlier import had. A numbered timetable settles which weeks exist.
@@ -1203,7 +1237,6 @@ export async function generateSyllabusPlan(params: {
     summary,
     weeks,
     exams,
-    courseUpdateLabel: en ? 'Syllabus Update' : '課綱更新',
   });
 
   const heuristicSchedule = detectScheduleFromSyllabusText(sourceText);
@@ -1249,6 +1282,8 @@ export async function generateSyllabusPlan(params: {
     rootFolder.name = courseTitle;
   }
   for (const folder of newFolders) store.folders.set(folder.id, folder);
+  const renamed = renamedFolders.map(({ folder, to }) => ({ id: folder.id, from: folder.name, to }));
+  for (const { folder, to } of renamedFolders) folder.name = to;
   store.coursePlans.set(plan.id, plan);
   persistStoreNow();
 
@@ -1261,6 +1296,7 @@ export async function generateSyllabusPlan(params: {
     planned_by: llmPlanned ? 'llm' : 'fallback',
     created_folders: createdFolders,
     reused_folders: reusedFolders,
+    renamed_folders: renamed,
     skipped_non_material_weeks: skippedNonMaterialWeeks,
     overview_note_id: overview.noteId,
     overview_document_id: overview.docId,

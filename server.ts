@@ -11,6 +11,8 @@ import { autoTopK, DEFAULT_RUNTIME, knownModelLimits, modelCapabilities, provide
 import { animateMascotAssets, getMascotStatus } from './src/mascot.js';
 import { folderSubtree, inferWorkspaceType, isCliProvider, isDocumentOfficial, nextSeq, loadStore, persistStoreNow, Preferences, pruneInactiveDocuments, pruneOldJobs, readCliOptions, schedulePersist, store } from './src/store.js';
 import { clearVectors, loadVectorCache, pruneOrphanVectors, saveVectorCacheNow, scheduleVectorCacheSave } from './src/vectorStore.js';
+import { assessLearnerState, decideTier, type LearnerState } from './src/learnerState.js';
+import { askImagePath, imageNoteText, imageReader, MAX_IMAGE_BYTES, parseAskImage, readAskImage, saveAskImage, type ImageNote } from './src/imageNote.js';
 import { appendTurnLog, turnLogPath, verifyTurnLog } from './src/turnLog.js';
 import { deleteCourseWithContent, previewCourseContentDelete } from './src/courseDelete.js';
 import type { CoursePlanRecord, RecordEntry } from './src/store.js';
@@ -26,7 +28,9 @@ import {
   generateWeekPreview,
   recommendFolderForMaterial,
   StudyHttpError,
+  weekTypeLabel,
 } from './src/study.js';
+import { mergeOverview, patchWeekRow } from './src/overviewNote.js';
 import {
   COURSE_PALETTE,
   addCourseMilestone,
@@ -36,6 +40,8 @@ import {
   deleteCoursePlan,
   ensureCourseOverviewNote,
   ensureCourseSchedule,
+  generateOverviewMarkdown,
+  overviewBaseline,
   updateCalendarEvent,
   updateCalendarSettings,
   updateCourseMilestoneNotes,
@@ -64,7 +70,7 @@ import {
   saveCloudKey,
   testEngineConnection,
 } from './src/llm.js';
-import { clearRetrievalCaches, courseEvidence, courseHistory, evidenceRows, expandPageEvidence, expandTextEvidence, generateAnswer, policyQuestion, retrieveWithRetry, searchQuery } from './src/tutor.js';
+import { clearRetrievalCaches, courseEvidence, courseHistory, evidenceRows, expandPageEvidence, expandTextEvidence, generateAnswer, policyQuestion, retrieve, retrieveWithRetry, searchQuery } from './src/tutor.js';
 import { embeddingModel, mineruUrl, MODEL_RELIABILITY_CAUTIONS, normalizeMineruUrl } from './src/config.js';
 
 const ROOT = process.cwd();
@@ -442,44 +448,38 @@ app.post('/api/folders', (req, res) => {
   res.status(201).json(folder);
 });
 
+// Brings the overview note in line with a renamed course or a changed week before `next` is saved.
 async function updateOverview(plan: CoursePlanRecord, next: CoursePlanRecord, weekNumber?: number) {
   if (!plan.overview_note_id) return;
   const note = store.personalNotes.get(plan.overview_note_id);
   const doc = note && store.documents.get(note.document_id);
   if (!note || !doc) throw httpError(409, '找不到課程總覽筆記，請先確認筆記。');
-  let markdown = doc.markdown;
-  if (weekNumber !== undefined) {
-    const week = next.weeks.find(item => item.week_number === weekNumber)!;
-    const labels: Record<string, [string, string]> = {
-      lecture: ['課程', 'Lecture'], holiday: ['放假', 'Holiday'],
-      exam: ['考試', 'Exam'], activity: ['評量／活動', 'Activity'],
-    };
-    let matches = 0;
-    markdown = markdown.replace(/^(\|[^\n]+\|)\s*$/gm, (line) => {
-      const cells = line.slice(1, line.lastIndexOf('|')).split('|');
-      const key = cells[0]?.trim();
-      if (cells.length < 5 || !new RegExp(`^(?:week\\s*${weekNumber}|第\\s*${weekNumber}\\s*[週周])$`, 'i').test(key)) return line;
-      matches++;
-      const oldType = cells[1].trim();
-      const isEnglish = /^[A-Za-z]/.test(oldType);
-      cells[1] = ` ${labels[week.week_type][isEnglish ? 1 : 0]} `;
-      cells[2] = ` ${week.title.replace(/\|/g, '／')} `;
-      return `|${cells.join('|')}|`;
-    });
-    if (matches !== 1) throw httpError(409, '課程總覽中找不到唯一的週次資料列，請先確認筆記格式。');
-  }
-  if (plan.course_title !== next.course_title) {
+  const generated = generateOverviewMarkdown(next);
+  let markdown = generated;
+  if (note.manually_edited) {
+    const merged = mergeOverview(doc.markdown, overviewBaseline(note), generated);
+    markdown = merged.markdown;
+    // The user changed the week table, so only this week's type and topic are replaced in it.
+    if (weekNumber !== undefined && merged.pending.some(section => section.index === 0)) {
+      const week = next.weeks.find(item => item.week_number === weekNumber)!;
+      const type = { zh: weekTypeLabel(week.week_type, false), en: weekTypeLabel(week.week_type, true) };
+      const patched = patchWeekRow(markdown, weekNumber, type, week.title);
+      if (patched === null) throw httpError(409, '課程總覽中找不到唯一的週次資料列，請先確認筆記格式。');
+      markdown = patched;
+    }
     const header = markdown.split('\n')[0];
-    if (header.startsWith('# ') && header.includes(plan.course_title)) {
-      markdown = markdown.replace(header, header.replace(plan.course_title, next.course_title));
+    if (plan.course_title !== next.course_title && header === doc.markdown.split('\n')[0].trim() &&
+        header.startsWith('# ') && header.includes(plan.course_title)) {
+      markdown = header.replace(plan.course_title, () => next.course_title) + markdown.slice(header.length);
     }
   }
   const title = plan.course_title !== next.course_title && doc.name.includes(plan.course_title)
-    ? doc.name.replace(plan.course_title, next.course_title) : doc.name;
+    ? doc.name.replace(plan.course_title, () => next.course_title) : doc.name;
   const id = await ingestDocument({ name: title, raw: Buffer.from(markdown), kind: 'personal', noteId: note.id });
   if (note.document_id !== doc.id || doc.markdown !== store.documents.get(doc.id)?.markdown) {
     throw httpError(409, '總覽筆記剛被修改，請重新整理後再試。');
   }
+  if (note.manually_edited) note.generated_markdown = generated;
   if (id !== doc.id) {
     doc.active = false;
     const info = store.documentInfo.get(doc.id);
@@ -534,6 +534,7 @@ app.patch('/api/folders/:key', async (req, res, nextError) => {
     folder.official = Boolean(body.official);
   }
   if (hasName) {
+    if (name !== folder.name) folder.custom_name = true;
     folder.name = name;
     for (const plan of store.coursePlans.values()) {
       for (const week of plan.weeks) {
@@ -667,8 +668,9 @@ app.get('/api/notes/:key', (req, res) => {
   if (!note) throw httpError(404, '找不到資料。');
   const doc = store.documents.get(note.document_id);
   if (!doc) throw httpError(404, '找不到資料。');
+  const { generated_markdown: _generated, ...fields } = note;
   res.json({
-    ...note,
+    ...fields,
     title: doc.name,
     markdown: doc.markdown,
   });
@@ -692,6 +694,9 @@ app.post('/api/notes', async (req, res, next) => {
       throw httpError(404, '找不到資料。');
     }
     const linkedOriginalId = originalId ?? old?.original_id ?? null;
+    // Remember what BIIBO wrote before the first edit, so a later syllabus replaces only that.
+    const generatedMarkdown = old?.role !== 'course_overview' ? undefined
+      : old.manually_edited ? old.generated_markdown : store.documents.get(old.document_id)?.markdown;
 
     let docId: string;
     try {
@@ -726,6 +731,7 @@ app.post('/api/notes', async (req, res, next) => {
       pinned: old?.pinned ?? Boolean(body.pinned),
       role: old?.role ?? 'general',
       manually_edited: true,
+      ...(generatedMarkdown ? { generated_markdown: generatedMarkdown } : {}),
     });
     for (const plan of store.coursePlans.values()) {
       if (plan.overview_note_id === key) plan.overview_document_id = docId;
@@ -1005,6 +1011,7 @@ app.put('/api/settings', (req, res) => {
     cli_options: cliOptions,
     runtime: runtime || undefined,
     ...(nextMineruUrl ? { mineru_url: nextMineruUrl } : {}),
+    show_learning_card: typeof body.show_learning_card === 'boolean' ? body.show_learning_card : store.settings.show_learning_card !== false,
   };
   store.settings = next;
   schedulePersist();
@@ -1071,19 +1078,6 @@ function parseHintTier(raw: unknown): 1 | 2 | 3 {
   return 1;
 }
 
-function parsePositiveTurnId(raw: unknown): number | null {
-  if (typeof raw === 'number' && Number.isInteger(raw) && raw >= 1) {
-    return raw;
-  }
-  if (typeof raw === 'string' && /^\d+$/.test(raw.trim())) {
-    const parsed = Number(raw.trim());
-    if (Number.isInteger(parsed) && parsed >= 1) {
-      return parsed;
-    }
-  }
-  return null;
-}
-
 app.get('/api/conversations', (_req, res) => {
   const turnCounts = new Map<string, number>();
   const sources = new Map<string, string>();
@@ -1120,13 +1114,16 @@ app.post('/api/ask', async (req, res, next) => {
       throw httpError(422, '請輸入問題，長程式碼可擷取相關片段。');
     }
 
+    const image = body.image == null ? null : parseAskImage(body.image);
+    if (body.image != null && !image) throw httpError(422, store.settings.language === 'en' ? 'Attach a PNG or JPEG picture.' : '請附上 PNG 或 JPEG 圖片。');
+    if (image && image.bytes.length > MAX_IMAGE_BYTES) throw httpError(413, store.settings.language === 'en' ? 'The picture is larger than 3 MB.' : '圖片超過 3 MB，請縮小或裁切後再試。');
+
     const conversationId = typeof body.conversation_id === 'string' && body.conversation_id ? body.conversation_id : null;
     const chunkId = typeof body.chunk_id === 'string' && body.chunk_id ? body.chunk_id : null;
     const modeInput = body.mode;
     const mode: 'hint' | 'concept' | 'debug' | 'ask' =
       modeInput === 'hint' || modeInput === 'concept' || modeInput === 'debug' || modeInput === 'ask' ? modeInput : store.settings.mode;
     const isGuidedMode = mode === 'hint' || mode === 'debug';
-    const escalateTurnId = isGuidedMode ? parsePositiveTurnId(body.escalate_from_turn_id) : null;
 
     const rawScope = body.scope && typeof body.scope === 'object' ? (body.scope as Record<string, unknown>) : null;
     const quizRef = body.quiz_question && typeof body.quiz_question === 'object' ? body.quiz_question as Record<string, unknown> : null;
@@ -1171,49 +1168,94 @@ app.post('/api/ask', async (req, res, next) => {
         : typeof body.course_id === 'string' && body.course_id ? body.course_id : null;
       if (courseId) requiredCoursePlan(courseId);
       const courseTitle = courseId ? store.coursePlans.get(courseId)?.course_title : undefined;
-      const sourceTurn =
-        isGuidedMode && conversationId && escalateTurnId !== null
-          ? store.turns.find((t) => t.conversation_id === conversationId && t.id === escalateTurnId) || null
-          : null;
-      const rootTurnId = sourceTurn
-        ? (typeof sourceTurn.result?.root_turn_id === 'number' && Number.isInteger(sourceTurn.result.root_turn_id)
-            ? sourceTurn.result.root_turn_id
-            : sourceTurn.id)
-        : null;
-      const rootQuestion = sourceTurn
-        ? (String(sourceTurn.result?.root_question || sourceTurn.question || q).trim() || q)
-        : q;
-      const explicitTier =
-        isGuidedMode && body.hint_tier !== undefined && body.hint_tier !== null
-          ? parseHintTier(body.hint_tier)
-          : null;
-      const escalatedTier = sourceTurn
-        ? (Math.min(3, parseHintTier(sourceTurn.result?.hint_tier) + 1) as 1 | 2 | 3)
-        : null;
-      const effectiveTier: 1 | 2 | 3 =
-        escalatedTier !== null
-          ? (Math.min(3, Math.max(escalatedTier, explicitTier ?? escalatedTier)) as 1 | 2 | 3)
-          : (explicitTier ?? 1);
-      const previousHints =
-        sourceTurn && rootTurnId !== null
-          ? store.turns
-              .filter(
-                (t) =>
-                  t.conversation_id === conversationId &&
-                  (t.id === rootTurnId || t.result?.root_turn_id === rootTurnId) &&
-                  t.result?.status === 'answered'
-              )
-              .sort((a, b) => a.id - b.id)
-              .map((t) => String(t.answer || '').trim())
-              .filter(Boolean)
-          : [];
-      const effectiveQuestion = sourceTurn ? rootQuestion : q;
-
+      const start = performance.now();
+      // A typed message continues the last guided problem unless the assessment says it is a new one;
+      // decideTier() then moves the tier, so no button is involved.
       const historyInCourse = courseHistory(historyRaw, courseId);
+      const lastGuided = isGuidedMode && !quizContext
+        ? historyInCourse.filter((t) => (t.mode === 'hint' || t.mode === 'debug') && t.hint_tier != null && t.status !== 'error').at(-1) ?? null
+        : null;
+      const lastRootId = lastGuided ? Number(lastGuided.root_turn_id ?? lastGuided.turn_id) : null;
+      const lastRootQuestion = lastGuided ? String(lastGuided.root_question || lastGuided.question || '').trim() : '';
+      let imageNote: ImageNote | null = null;
+      let imageMs = 0;
+      if (image) {
+        const reader = await imageReader(prefs.provider, prefs.model);
+        if (!reader) {
+          throw httpError(422, en
+            ? 'The current model cannot read pictures, and no local Ollama model that can was found. Install one such as qwen3.5:4b-q4_K_M, or describe the picture in words.'
+            : '目前的模型不能讀圖，本機 Ollama 也沒有可讀圖的模型。請安裝 qwen3.5:4b-q4_K_M 等模型，或改用文字描述圖片。');
+        }
+        imageNote = await readAskImage({ image, question: q, language: prefs.language, reader, runtime });
+        saveAskImage(image);
+        imageMs = Math.round(performance.now() - start);
+      }
+      const noteOf = (t: Record<string, unknown>) => (t.image as { note?: ImageNote } | undefined)?.note;
+      const newImage = imageNote ? imageNoteText(imageNote, prefs.language) : '';
+      const earlierNote = lastRootId === null ? undefined
+        : historyInCourse.filter((t) => (t.turn_id === lastRootId || t.root_turn_id === lastRootId) && noteOf(t)).map(noteOf).at(-1);
+      const earlierImage = earlierNote ? imageNoteText(earlierNote, prefs.language) : '';
+      const assessStart = performance.now();
+      let assessCalls = 0;
+      const learnerState = isGuidedMode
+        ? await assessLearnerState({
+            message: q,
+            ...(newImage ? { image: newImage } : {}),
+            onModelCall: () => { assessCalls += 1; },
+            language: prefs.language,
+            provider: prefs.provider,
+            model: prefs.model,
+            runtime,
+            ...(lastGuided
+              ? {
+                  chain: {
+                    root_question: lastRootQuestion,
+                    last_message: String(lastGuided.question || ''),
+                    last_hint: String(lastGuided.answer || '').slice(0, 600),
+                    // An assessment can fail on one turn, so take the newest one of this problem.
+                    state: (historyInCourse
+                      .filter((t) => t.learner_state && (t.turn_id === lastRootId || t.root_turn_id === lastRootId))
+                      .at(-1)?.learner_state as LearnerState | undefined) ?? null,
+                    correction: typeof lastGuided.idea_correction === 'string' ? lastGuided.idea_correction : '',
+                    ...(earlierImage ? { image: earlierImage } : {}),
+                  },
+                }
+              : {}),
+          })
+        : null;
+      const assessMs = isGuidedMode ? Math.round(performance.now() - assessStart) : 0;
+      const decision = isGuidedMode
+        ? decideTier(
+            lastGuided ? { tier: parseHintTier(lastGuided.hint_tier), answered: lastGuided.status === 'answered' } : null,
+            learnerState
+          )
+        : null;
+      const continuing = decision !== null && decision.action !== 'start';
+      const rootTurnId = continuing ? lastRootId : null;
+      const effectiveQuestion = continuing ? lastRootQuestion : q;
+      const inChain = (t: Record<string, unknown>) =>
+        rootTurnId !== null && (t.turn_id === rootTurnId || t.root_turn_id === rootTurnId);
+      const previousHints = historyInCourse
+        .filter((t) => inChain(t) && t.status === 'answered')
+        .map((t) => String(t.answer || '').trim())
+        .filter(Boolean);
+
+      // Earlier hints of this problem reach the model as a summary. The last one stays whole only when
+      // the student asks what it meant; otherwise small models tend to write it out again.
       const history = historyInCourse
         .filter((t) => t.status !== 'error' && t.quiz_review !== true)
-        .filter((t) => !(sourceTurn && rootTurnId !== null && (t.turn_id === rootTurnId || t.root_turn_id === rootTurnId)))
-        .map((t) => ({ question: String(t.question || ''), answer: String(t.answer || '') }));
+        .filter((t) => !inChain(t) || (learnerState?.progress === 'asking' && t.turn_id === lastGuided?.turn_id))
+        .map((t) => ({ question: String(t.question || ''), answer: String(t.answer || ''), note: noteOf(t) }));
+      // The pictures are student data in text form; the course material stays the only source to cite.
+      const imageContext = [
+        newImage && `${en ? 'Picture the student attached to this message (converted to text)' : '學生這次附上的圖片（已轉成文字）'}：\n${newImage}`,
+        continuing && earlierImage && `${en ? 'Picture the student attached earlier (converted to text)' : '學生先前附上的圖片（已轉成文字）'}：\n${earlierImage}`,
+      ].filter(Boolean);
+      if (imageContext.length) {
+        imageContext.push(en
+          ? 'About the picture: it is the student\'s own data and has no passage ID, so write "your picture" and never add [S] for it. State only what it shows. Say it is not known yet when the picture cannot show it, such as the cause or which predictions are correct.'
+          : '圖片使用規則：圖片是學生自己的資料，沒有段落標號，提到時寫「你的圖」，不可標 [S]。只能說圖上看得到的事實；圖無法顯示的事（例如原因、哪些預測是正確的）要說還不知道。');
+      }
 
       let rows = evidenceRows();
       let chosen = chunkId ? rows.find((r) => r.id === chunkId) || null : null;
@@ -1239,8 +1281,12 @@ app.post('/api/ask', async (req, res, next) => {
         if (chosen && !rows.some(row => row.id === chosen!.id)) chosen = null;
       }
 
-      const start = performance.now();
-      const query = quizContext ? `${quizContext.searchText}\n${effectiveQuestion}` : searchQuery(effectiveQuestion, history);
+      const retrievalStart = performance.now();
+      // A follow-up searches with the original problem, the student's current idea and what they just added.
+      const query = quizContext ? `${quizContext.searchText}\n${effectiveQuestion}`
+        : continuing ? [effectiveQuestion, learnerState?.student_idea, q].filter(Boolean).join('\n') : searchQuery(effectiveQuestion, history);
+      // "What does this chart show?" only finds material through what the picture contains.
+      const pictureQuery = imageNote ? `\n${[imageNote.kind, imageNote.text].filter(Boolean).join(' ').slice(0, 300)}` : '';
       const preferOfficial = policyQuestion(quizContext ? effectiveQuestion : query);
       // Rules, deadlines and grading come only from official sources when any are in scope,
       // so a personal note with a wrong date cannot answer. An explicit material selection is kept.
@@ -1253,24 +1299,29 @@ app.post('/api/ask', async (req, res, next) => {
       }
 
       const quote = scope && rows.length ? scope.quote : '';
-      const retrievalQuery = quote ? `${quote}\n${query}` : query;
+      const retrievalQuery = (quote ? `${quote}\n${query}` : query) + pictureQuery;
       if (runtime.mode === 'auto') runtime.top_k = autoTopK(runtime.context, effectiveQuestion, runtime.provider_group);
-      const retrieved = await retrieveWithRetry(rows, retrievalQuery, quizContext ? quizContext.searchText : effectiveQuestion, prefs.retriever, runtime.top_k, { preferOfficial });
+      let retrieved = await retrieveWithRetry(rows, retrievalQuery, quizContext ? quizContext.searchText : effectiveQuestion, prefs.retriever, runtime.top_k, { preferOfficial });
       let hits = retrieved.hits;
       if (scope?.page && !scope.blocks.length && !quote && hits.length) {
         hits = expandPageEvidence(rows, hits);
       }
-      const retrievalMs = Math.round(performance.now() - start);
+      let retrievalMs = Math.round(performance.now() - retrievalStart);
       if (chosen) {
         hits = [chosen, ...hits.filter((r) => r.id !== chosen!.id)].slice(0, runtime.top_k);
       }
       if (!scope) hits = expandTextEvidence(rows, hits, Math.max(runtime.top_k, 5), retrievalQuery);
 
-      const reply = await generateAnswer({
+      const answerStart = performance.now();
+      const searchTerms = !scope && !quizContext ? learnerState?.search_terms ?? '' : '';
+      const answerWith = (evidence: typeof hits, willSearchAgain: boolean) => generateAnswer({
         question: effectiveQuestion,
         quizContext: quizContext?.text,
-        history,
-        hits,
+        ...(imageContext.length ? { imageContext: imageContext.join('\n') } : {}),
+        history: history.map(({ question, answer, note }) => ({
+          question: note ? `${question}\n${en ? '(attached picture)' : '（附圖）'}${imageNoteText(note, prefs.language)}` : question, answer,
+        })),
+        hits: evidence,
         mode,
         provider: prefs.provider,
         model: prefs.model,
@@ -1279,12 +1330,38 @@ app.post('/api/ask', async (req, res, next) => {
         runtime,
         ...(isGuidedMode
           ? {
-              hintTier: effectiveTier,
+              hintTier: decision!.tier,
               previousHints,
               courseTitle,
+              learner: { state: learnerState, willSearchAgain, ...(continuing ? { followUp: q } : {}) },
             }
           : {}),
       });
+      let reply = await answerWith(hits, Boolean(searchTerms));
+      if (searchTerms && reply.status === 'insufficient') {
+        // The material may use other words than the student, so search once more with the terms from the assessment.
+        const secondStart = performance.now();
+        // Embeddings match reworded questions better than hybrid, where shared common words dilute the ranking.
+        const second = await retrieve(rows, `${searchTerms}\n${q}`, prefs.retriever === 'tfidf' ? 'tfidf' : 'dense', runtime.top_k, 0.09, undefined, { preferOfficial });
+        const known = new Set(hits.map((h) => h.id));
+        const added = expandTextEvidence(rows, second.hits, Math.max(runtime.top_k, 5), searchTerms).filter((h) => !known.has(h.id));
+        retrievalMs += Math.round(performance.now() - secondStart);
+        if (added.length) {
+          hits = [...added, ...hits].slice(0, Math.max(runtime.top_k, 5));
+          retrieved = { ...retrieved, attempts: retrieved.attempts + 1 };
+        }
+        const first = reply;
+        reply = await answerWith(hits, false);
+        reply.model_calls = (reply.model_calls ?? 0) + (first.model_calls ?? 0);
+      }
+      const timings = {
+        ...(imageNote ? { image_ms: imageMs } : {}),
+        assess_ms: assessMs,
+        retrieval_ms: retrievalMs,
+        answer_ms: Math.round(performance.now() - answerStart) - (reply.judge_ms ?? 0),
+        judge_ms: reply.judge_ms ?? 0,
+        model_calls: (reply.model_calls ?? 0) + assessCalls + (imageNote ? 1 : 0),
+      };
 
       const turnId = store.nextTurnId++;
       const result: Record<string, unknown> = {
@@ -1322,14 +1399,17 @@ app.post('/api/ask', async (req, res, next) => {
             : null,
         ].filter(Boolean).join(' ') || null,
         latency_ms: Math.round(performance.now() - start),
+        timings,
       };
+      if (image && imageNote) result.image = { id: image.id, note: imageNote };
+      if (reply.output_check) result.output_check = reply.output_check;
+      if (reply.grounded === false) result.grounded = false;
       if (isGuidedMode) {
-        result.hint_tier = reply.hint_tier ?? effectiveTier;
+        result.hint_tier = reply.hint_tier ?? decision!.tier;
         result.root_turn_id = rootTurnId ?? turnId;
         result.root_question = effectiveQuestion;
-        if (reply.output_check) {
-          result.output_check = reply.output_check;
-        }
+        result.learner_state = learnerState;
+        result.tier_decision = decision;
       }
       if (reply.retrieved_evidence?.length) {
         result.retrieved_evidence = reply.retrieved_evidence;
@@ -1375,8 +1455,18 @@ app.post('/api/ask', async (req, res, next) => {
           retrieval_ids: hits.map((h) => h.id),
           citations: reply.citations.map((c) => ({ label: c.label, document_id: c.document_id, page: c.page })),
           output_check: check
-            ? { passed: check.passed, retries_used: check.retries_used, sanitized: check.sanitized, violations: [...check.violations] }
+            ? {
+                passed: check.passed, retries_used: check.retries_used, sanitized: check.sanitized, violations: [...check.violations],
+                ...(check.judge ? { judge: check.judge } : {}),
+                ...(check.question_added ? { question_added: true } : {}),
+              }
             : null,
+          learner_state: learnerState,
+          tier_decision: decision,
+          idea_correction: typeof lastGuided?.idea_correction === 'string' && continuing ? lastGuided.idea_correction : null,
+          grounded: reply.grounded !== false && reply.status === 'answered',
+          timings,
+          ...(image && imageNote ? { image: { id: image.id, note: imageNote } } : {}),
           blocked: Boolean(check && (!check.passed || check.retries_used > 0 || check.sanitized)),
         });
       } catch (logErr) {
@@ -1395,6 +1485,32 @@ app.post('/api/ask', async (req, res, next) => {
   } catch (err) {
     next(err);
   }
+});
+
+// Pictures attached to questions. The name is the hash of the content, so it never changes.
+app.get('/api/attachments/:id', (req, res) => {
+  const file = askImagePath(String(req.params.id));
+  if (!file) throw httpError(404, '找不到圖片。');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'private, max-age=31536000, immutable');
+  res.type(path.extname(file)).send(fs.readFileSync(file));
+});
+
+// The student corrects how the tutor understood their idea; the next message in the same problem uses it.
+app.put('/api/turns/:id/idea', (req, res) => {
+  const turn = store.turns.find((t) => t.id === Number(req.params.id));
+  if (!turn) throw httpError(404, '找不到資料。');
+  if (turn.result?.hint_tier == null) throw httpError(422, '這則回覆沒有可更正的想法。');
+  const idea = typeof req.body?.idea === 'string' ? req.body.idea.replace(/\s+/g, ' ').trim() : '';
+  if (!idea || idea.length > 200) throw httpError(422, '請輸入 1 到 200 字的想法。');
+  const state = turn.result.learner_state as LearnerState | null | undefined;
+  turn.result = {
+    ...turn.result,
+    idea_correction: idea,
+    ...(state ? { learner_state: { ...state, student_idea: idea } } : {}),
+  };
+  schedulePersist();
+  res.json({ turn_id: turn.id, idea_correction: idea, learner_state: turn.result.learner_state ?? null });
 });
 
 // Append-only turn log: read-only download and chain verification. No route edits or deletes it.
@@ -2011,6 +2127,7 @@ app.post('/api/courses/:id/milestones', lockedCourseRoute('正在更新這門課
   const outcome = await addCourseMilestone(courseId, (req.body || {}) as Record<string, unknown>);
   res.status(201).json({
     milestone: outcome.milestone,
+    overview_update_mode: outcome.overview_update_mode,
     plan: enrichCoursePlan(outcome.plan),
   });
 }));
@@ -2021,6 +2138,7 @@ app.patch('/api/courses/:id/milestones/:index', lockedCourseRoute('正在更新�
   const outcome = await updateCourseMilestoneNotes(courseId, examIndex, body.notes ?? '');
   res.json({
     milestone: outcome.milestone,
+    overview_update_mode: outcome.overview_update_mode,
     plan: enrichCoursePlan(outcome.plan),
   });
 }));

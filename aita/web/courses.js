@@ -2587,6 +2587,7 @@
         $("course-editor-dialog").close();
         await loadCoursesData();
         if (typeof window.refreshSyllabusPlan === "function") await window.refreshSyllabusPlan();
+        window.notifyOverviewKept?.(result.overview_update_mode);
         if (result.evacuated_files > 0) {
           const msg = english()
             ? `Saved course. ${result.evacuated_files} file(s) from deleted week(s) were moved safely to the course root folder.`
@@ -2702,6 +2703,7 @@
       renderCoursesGrid();
       renderCalendar();
       window.showBiiboToast?.(tr("已更新備註"), activeMilestoneContext.title);
+      window.notifyOverviewKept?.(res.overview_update_mode);
     } catch (error) {
       if (statusEl) statusEl.textContent = friendlyError(error);
     } finally {

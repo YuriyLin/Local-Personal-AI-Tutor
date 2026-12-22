@@ -85,6 +85,35 @@ export function copiesExample(answer: string, exampleAnswer: string, threshold =
   return shared / answerGrams.size >= threshold;
 }
 
+/** True when two short questions ask nearly the same thing. */
+export function sameQuestion(a: string, b: string): boolean {
+  const [left, right] = [characterBigrams(a), characterBigrams(b)];
+  const smaller = Math.min(left.size, right.size);
+  if (!smaller) return false;
+  let shared = 0;
+  for (const gram of left) if (right.has(gram)) shared++;
+  return shared / smaller >= 0.7;
+}
+
+/**
+ * True when at least 40% of an answer consists of sentences already given in an earlier hint.
+ * Compared sentence by sentence, so an old opening followed by one new point still counts.
+ */
+export function repeatsHint(answer: string, earlierHint: string): boolean {
+  const earlier = characterBigrams(earlierHint);
+  let total = 0;
+  let repeated = 0;
+  for (const sentence of answer.split(/[。！？!?；;\n]+/)) {
+    const grams = characterBigrams(sentence);
+    total += grams.size;
+    if (grams.size < 10) continue;
+    let shared = 0;
+    for (const gram of grams) if (earlier.has(gram)) shared++;
+    if (shared / grams.size >= 0.8) repeated += grams.size;
+  }
+  return total >= 30 && repeated / total >= 0.4;
+}
+
 export const GUIDED_EXAMPLES: readonly GuidedFewShotExample[] = [
   // ============================================================================
   // General ML — Traditional Chinese (zh-Hant)

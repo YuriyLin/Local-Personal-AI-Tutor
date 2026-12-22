@@ -41,8 +41,6 @@ BIIBO 智慧排程|BIIBO Smart Schedule
 複製程式碼|Copy code
 參考來源與檢索詳情|Sources & retrieval details
 引用原文|Cited excerpts
-想看更具體的方法與排查步驟（Tier 2）|Show more specific method and debugging steps (Tier 2)
-請提供少量關鍵程式碼骨架提示（Tier 3）|Show a brief key code skeleton hint (Tier 3)
 MinerU 文件解析與圖片 OCR|MinerU Document Parsing & Image OCR
 選用|Optional
 本機 MinerU 用於高精準 PDF 排版／表格／公式解析，以及課綱截圖的圖片 OCR。未啟用時，PDF 會自動改用內建 PDF.js，圖片課綱可改用純文字匯入。|Local MinerU handles high-accuracy PDF layout, tables, equations, and image OCR for syllabus screenshots. When disabled, PDFs fall back to built-in PDF.js and syllabus images can use plain text.
@@ -431,6 +429,10 @@ Fast 模式|Fast mode
 匯出 Markdown|Export Markdown
 刪除筆記|Delete note
 已刪除筆記|Note deleted
+已重新建立總覽筆記|Overview note recreated
+內容依目前儲存的規劃產生。|It was written from the saved plan.
+總覽筆記保留了你改過的表格|Your changed table was kept in the overview note
+新版表格加在筆記末尾，請核對後刪除不需要的那份。|The new version is at the end of the note. Check both and delete the one you do not need.
 無法刪除筆記，請稍後再試。|Could not delete the note. Please try again.
 尚未輸入內容，開始撰寫後即可即時預覽。|Nothing to preview yet. Start writing in Markdown to see a live preview.
 插入目前 PDF 頁碼標記|Insert current PDF page anchor
@@ -636,10 +638,45 @@ AI 模型引擎|AI model engine
 此處參數用於助教問答；課綱、筆記及測驗使用各自的生成參數。實際生效參數依模型與供應商為準；本機 CLI 自行控制輸出長度與溫度。|These controls apply to tutor answers; syllabus planning, notes, and quizzes use their own generation settings. Effective parameters depend on the model and provider; local CLIs manage output length and temperature.
 Tier 1 · 方向引導|Tier 1 · Directional Guidance
 Tier 2 · 方法建議|Tier 2 · Method Suggestions
-Tier 3 · 少量程式碼|Tier 3 · Minimal Code Snippet
-需要更多提示 → Tier 2 方法建議|Need more hints → Tier 2 Method Suggestions
-需要程式片段 → Tier 3 少量範例|Need a code snippet → Tier 3 Minimal Example
-已達最高提示層級 (Tier 3)|Maximum hint tier reached (Tier 3)
+Tier 3 · 關鍵範例|Tier 3 · Key Example
+解題歷程|Your progress
+你的想法|Your idea
+試過的方法|Already tried
+目前卡在|Stuck on
+你還沒說自己的想法|You have not said what you think yet
+這裡不對|This is not right
+補上我的想法|Add my idea
+你真正的想法|What you actually think
+儲存更正|Save correction
+已依你的更正，下一則提示會採用。|Corrected. The next hint will use it.
+無法儲存更正，請稍後再試。|Could not save the correction. Try again later.
+在提示上方顯示解題歷程卡|Show the progress card above each hint
+新的問題，從方向引導開始|New problem, starting with a direction
+你還卡在同一題，提示更具體一級|Still stuck on the same problem, one tier more specific
+已是最具體的提示，換個角度再試|Already the most specific tier, trying another angle
+你有進展，維持目前層級|You are making progress, staying at this tier
+你說已經解決，維持目前層級|You said it is solved, staying at this tier
+先試一小步，再給更具體的提示|Try one small step before a more specific hint
+你在釐清提示，維持目前層級|You are clarifying the hint, staying at this tier
+還看不出你是否卡住，維持目前層級|Not clear yet whether you are stuck, staying at this tier
+上一則沒有給出提示，維持目前層級|The last reply had no hint, staying at this tier
+這次無法判讀對話，維持目前層級|Could not read the dialogue this time, staying at this tier
+維持目前層級|Staying at this tier
+加入圖片|Add picture
+加入圖片，也可以在輸入框直接貼上|Add a picture, or paste one into the text box
+選擇圖片檔案|Choose a picture file
+準備送出的圖片|Picture ready to send
+移除圖片|Remove picture
+貼上的圖片|Pasted picture
+已加入圖片，請輸入想問的問題。|Picture added. Type your question.
+無法開啟這張圖片，請使用 PNG、JPEG 或 WebP。|This picture could not be opened. Use PNG, JPEG or WebP.
+圖片太大，請裁切後再試。|The picture is too large. Crop it and try again.
+正在讀取圖片…|Reading the picture…
+附上的圖片|Attached picture
+助教從圖片讀到的內容|What the tutor read in the picture
+圖中文字|Text in the picture
+看不清楚|Unclear
+若有讀錯，請在下一則訊息說明。|If something was misread, say so in your next message.
 `.trim().split("\n").map(line => line.split("|")));
 
 let interfaceLanguage;

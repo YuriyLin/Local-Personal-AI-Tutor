@@ -1306,6 +1306,11 @@ textarea { resize: vertical; }
 }
 .turn-user h3 { font-size: 0.75rem; font-weight: 700; color: var(--mint-hover); margin: 0 0 0.2rem; }
 .turn-user p { font-size: 0.92rem; line-height: 1.55; margin: 0; color: var(--ink-primary); }
+.turn-image a { display: inline-block; }
+.turn-image img, .turn-image-pending { display: block; max-width: 100%; max-height: 220px; margin-top: 0.5rem; border: 1px solid var(--border-soft); border-radius: var(--radius-sm); }
+.turn-image details { font-size: 0.84rem; color: var(--ink-primary); }
+.turn-image details p, .turn-image details li { font-size: 0.84rem; line-height: 1.5; overflow-wrap: anywhere; white-space: pre-wrap; }
+.turn-image details ul { margin: 0.3rem 0; padding-left: 1.1rem; }
 
 .turn-tutor {
   padding: 0.9rem 1rem;
@@ -1572,43 +1577,39 @@ textarea { resize: vertical; }
   border-color: var(--butter-border);
   color: #7c5812;
 }
-.tier-escalation-bar {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 0.45rem;
-  margin-top: 0.6rem;
-  padding-top: 0.55rem;
-  border-top: 1px dashed var(--border-soft);
+/* What the tutor understood about the student, shown above each hint */
+.learning-card {
+  margin: 0.5rem 0 0.7rem;
+  padding: 0.6rem 0.75rem;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  font-size: 0.82rem;
+  color: var(--ink-secondary);
+  overflow-wrap: anywhere;
 }
-.tier-escalate-btn {
-  min-height: 32px;
-  padding: 0.32rem 0.75rem;
-  border-radius: var(--radius-xs);
-  border: 1px solid var(--mint-glow);
-  background: var(--mint-soft);
-  color: var(--mint-hover);
-  font-size: 0.8rem;
-  font-weight: 600;
-  white-space: normal;
-  text-align: left;
-  max-width: 100%;
+.learning-card-title { margin: 0; font-size: 0.8rem; font-weight: 700; color: var(--ink-primary); }
+.learning-card-tier { margin: 0.25rem 0 0; }
+.learning-card-tier q { margin-left: 0.35rem; }
+.learning-card dl {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 0.25rem 0.75rem;
+  margin: 0.45rem 0 0;
 }
-.tier-escalate-btn:hover:not(:disabled) {
-  background: #d5f0e7;
-  border-color: var(--mint-primary);
-}
-.tier-escalate-btn:disabled {
-  opacity: 0.55;
-  cursor: not-allowed;
-  transform: none;
-}
-.tier-max-label {
-  display: inline-flex;
-  align-items: center;
-  font-size: 0.78rem;
-  font-weight: 600;
-  color: var(--ink-muted);
+.learning-card dt { font-weight: 600; color: var(--ink-primary); }
+.learning-card dd { margin: 0; }
+.learning-card dd ul { margin: 0; padding-left: 1.1rem; }
+.learning-card-note, .learning-card-status { margin: 0.4rem 0 0; }
+.learning-card-status:empty { display: none; }
+.learning-card-edit { margin-top: 0.5rem; }
+.learning-card-form[hidden] { display: none; }
+.learning-card-form label { font-weight: 600; color: var(--ink-primary); }
+.learning-card-actions { display: flex; flex-wrap: wrap; gap: 0.45rem; }
+.learning-card-btn { min-height: 32px; padding: 0.3rem 0.7rem; font-size: 0.8rem; }
+@media (max-width: 480px) {
+  .learning-card dl { grid-template-columns: minmax(0, 1fr); gap: 0.1rem; }
+  .learning-card dd { margin-bottom: 0.3rem; }
 }
 
 /* Tutor Input Form */
@@ -1643,7 +1644,15 @@ form { display: grid; gap: 0.55rem; }
 
 .turn-log { display: flex; flex-wrap: wrap; gap: 0.35rem; margin: -0.2rem 0 0; font-size: 0.76rem; color: var(--ink-secondary); font-variant-numeric: tabular-nums; }
 .ask-footer { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; flex-wrap: wrap; }
+.ask-image { display: flex; align-items: center; gap: 0.6rem; padding: 0.35rem; border: 1px solid var(--border-soft); border-radius: var(--radius-sm); background: var(--bg-surface); font-size: 0.82rem; }
+.ask-image[hidden] { display: none; }
+.ask-image img { width: 56px; height: 44px; object-fit: contain; flex-shrink: 0; }
+.ask-image span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.ask-image button { min-height: 32px; padding: 0.3rem 0.7rem; font-size: 0.8rem; flex-shrink: 0; }
+.ask-image-pick { display: grid; place-items: center; width: 38px; min-height: 38px; padding: 0; flex-shrink: 0; }
 .mode-wrap { flex: 1; min-width: 120px; max-width: 165px; }
+.ask-footer .mode-wrap { min-width: 92px; }
+.ask-footer #send { margin-left: auto; }
 .actions { display: flex; gap: 0.55rem; justify-content: flex-end; align-items: center; flex-wrap: wrap; }
 .actions p { margin: 0 auto 0 0; }
 

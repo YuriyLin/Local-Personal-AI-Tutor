@@ -6,7 +6,20 @@ export type OutputViolationRule =
   | 'code_block_not_allowed'
   | 'code_lines_exceeded'
   | 'complete_function_detected'
-  | 'full_script_detected';
+  | 'full_script_detected'
+  | 'unclosed_code'
+  | 'missing_guiding_question'
+  | 'complete_solution'
+  | 'repeats_previous_hint'
+  | 'missing_code';
+
+export interface OutputJudgeMeta {
+  /** 'unavailable' means the judge gave no usable verdict, so only the rule checks applied. */
+  status: 'passed' | 'blocked' | 'unavailable' | 'skipped';
+  runs: number;
+  leaked_span?: string;
+  left_for_student?: string;
+}
 
 export interface OutputCheckInspection {
   passed: boolean;
@@ -24,6 +37,9 @@ export interface OutputCheckMeta {
   violations: OutputViolationRule[];
   details?: string[];
   effective_code_lines?: number;
+  judge?: OutputJudgeMeta;
+  /** The closing question came from the learner assessment because the model left it out. */
+  question_added?: boolean;
 }
 
 interface CodeSegment {
@@ -1864,12 +1880,81 @@ export function inspectGuidedOutput(
   };
 }
 
+/** True when a code fence or an inline backtick was opened but never closed: the reply was cut off. */
+export function hasUnclosedCode(answer: string): boolean {
+  let fence = '';
+  const prose: string[] = [];
+  for (const line of answer.split('\n')) {
+    const mark = /^[ \t]*(`{3,}|~{3,})(.*)$/.exec(line);
+    if (!fence && mark && !(mark[1][0] === '`' && mark[2].includes('`'))) fence = mark[1];
+    else if (fence && mark && mark[1][0] === fence[0] && mark[1].length >= fence.length) fence = '';
+    else if (!fence) prose.push(line);
+  }
+  if (fence) return true;
+  return (prose.join('\n').match(/(?<!\\)`/g) ?? []).length % 2 === 1;
+}
+
+/** True when the last paragraph asks the student something. */
+export function endsWithQuestion(answer: string): boolean {
+  const last = answer.replace(/\[S\d+\]/g, '').trim().split(/\n\s*\n/).at(-1) ?? '';
+  return /[？?]/.test(last.slice(-120));
+}
+
+/** True when a reply introduces a snippet ("this code checks ...") that is not there. */
+export function mentionsMissingCode(answer: string): boolean {
+  return !/```|~~~/.test(answer) && /(?:這段|以下|下面的?)(?:程式|骨架)|\b(?:this|the following) (?:code|snippet|skeleton)\b/i.test(answer);
+}
+
+/** Splits off the question that closes the last paragraph; `question` is empty when there is none. */
+export function splitClosingQuestion(answer: string): { body: string; question: string } {
+  const text = answer.trimEnd();
+  const found = /[^。！？!?\n]*[？?](?:\s*\[S\d+\])*$/.exec(text);
+  if (!found) return { body: text, question: '' };
+  return { body: text.slice(0, found.index).trimEnd(), question: found[0].trim() };
+}
+
+/** Checks that the reply is whole: nothing cut off and, for Tier 1 and 2, a question to continue from. */
+export function inspectCompleteness(
+  answer: string,
+  options: { requireQuestion: boolean; language?: 'zh-Hant' | 'en' }
+): { violations: OutputViolationRule[]; details: string[] } {
+  const en = normalizeLanguage(options.language) === 'en';
+  const violations: OutputViolationRule[] = [];
+  const details: string[] = [];
+  if (hasUnclosedCode(answer)) {
+    violations.push('unclosed_code');
+    details.push(en ? 'A code span or block was never closed, so the reply was cut off.' : '程式碼標記沒有閉合，回答中途斷掉。');
+  }
+  if (options.requireQuestion && !endsWithQuestion(answer)) {
+    violations.push('missing_guiding_question');
+    details.push(en ? 'The reply does not end with a guiding question.' : '結尾沒有引導問題。');
+  }
+  return { violations, details };
+}
+
+/** Drops the sentence that was cut off, keeping everything before it. */
+export function removeUnclosedTail(answer: string): string {
+  if (!hasUnclosedCode(answer)) return answer;
+  const lines = answer.split('\n');
+  while (lines.length && hasUnclosedCode(lines.join('\n'))) {
+    const last = lines.pop()!;
+    const cut = Math.max(...['。', '！', '？', '；', '. ', '? ', '; '].map((mark) => {
+      const at = last.lastIndexOf(mark, last.lastIndexOf('`'));
+      return at < 0 ? -1 : at + mark.length;
+    }));
+    if (cut > 0 && !hasUnclosedCode([...lines, last.slice(0, cut)].join('\n'))) lines.push(last.slice(0, cut).trimEnd());
+  }
+  return lines.join('\n').trim();
+}
+
 export function buildCorrectionMessage(
   inspection: OutputCheckInspection,
   tier: HintTier,
-  language?: 'zh-Hant' | 'en'
+  language?: 'zh-Hant' | 'en',
+  judge?: { leaked_span: string; left_for_student: string } | null
 ): string {
   const lang = normalizeLanguage(language);
+  const quoted = (text: string) => JSON.stringify(text);
   const rulesText = inspection.violations.join(', ') || 'policy_violation';
 
   if (lang === 'en') {
@@ -1885,6 +1970,21 @@ export function buildCorrectionMessage(
         reasons.push(`- [${rule}] Remove complete functions; use <=6-8 lines of skeleton with # ... placeholders.`);
       } else if (rule === 'full_script_detected') {
         reasons.push(`- [${rule}] Remove full script imports + training/main loop; show only the key fragment.`);
+      } else if (rule === 'unclosed_code') {
+        reasons.push(`- [${rule}] The reply was cut off inside a code span. Write a shorter reply and finish every sentence.`);
+      } else if (rule === 'missing_guiding_question') {
+        reasons.push(`- [${rule}] End with one separate line holding one short question for the student.`);
+      } else if (rule === 'missing_code') {
+        reasons.push(`- [${rule}] The reply talks about code that it does not contain. Add the 3-8 line fenced skeleton with # TODO, or describe the check in words without mentioning code.`);
+      } else if (rule === 'repeats_previous_hint') {
+        reasons.push(`- [${rule}] This is almost the same as an earlier hint. Do not list those points again; pick one and make it a smaller step the student can do now.`);
+      } else if (rule === 'complete_solution') {
+        reasons.push(
+          `- [${rule}] The reply already gives the complete solution to this task.` +
+          (judge?.leaked_span ? ` Remove this part: ${quoted(judge.leaked_span)}.` : '') +
+          (judge?.left_for_student ? ` Leave this for the student: ${quoted(judge.left_for_student)}.` : '') +
+          ' Turn it into a hint: keep the direction, replace the decisive step with something the student has to work out.'
+        );
       }
     }
     return [
@@ -1907,6 +2007,21 @@ export function buildCorrectionMessage(
       reasons.push(`- [${rule}] 禁止提供完整函式實作，請改為 ≤6-8 行含 # ... 佔位符的關鍵骨架。`);
     } else if (rule === 'full_script_detected') {
       reasons.push(`- [${rule}] 禁止提供含 import 與訓練／主流程的整支腳本，僅保留核心片段。`);
+    } else if (rule === 'unclosed_code') {
+      reasons.push(`- [${rule}] 回答在程式碼標記中途斷掉。請寫短一點，每句都要寫完。`);
+    } else if (rule === 'missing_guiding_question') {
+      reasons.push(`- [${rule}] 最後獨立成段，問學生 1 個短問題。`);
+    } else if (rule === 'missing_code') {
+      reasons.push(`- [${rule}] 回答提到一段程式，但沒有附上。請補上 3～8 行、留有 # TODO 的程式碼區塊，或改用文字說明檢查方式，不要提到程式。`);
+    } else if (rule === 'repeats_previous_hint') {
+      reasons.push(`- [${rule}] 這則和先前的提示幾乎一樣。不要再列同樣的幾點，只挑其中一點，切成學生現在就能做的更小一步。`);
+    } else if (rule === 'complete_solution') {
+      reasons.push(
+        `- [${rule}] 這則回答已經給出本題的完整解答。` +
+        (judge?.leaked_span ? `請拿掉這段：${quoted(judge.leaked_span)}。` : '') +
+        (judge?.left_for_student ? `這部分要留給學生：${quoted(judge.left_for_student)}。` : '') +
+        '改寫成提示：保留方向，把關鍵那一步換成學生要自己想出來的事。'
+      );
     }
   }
 

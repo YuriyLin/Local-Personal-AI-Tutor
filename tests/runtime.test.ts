@@ -101,14 +101,15 @@ test('Anthropic output limit is reported as truncation', async t => {
 });
 
 test('model capabilities come from Ollama metadata, and anything not advertised stays unknown', async t => {
-  const unknown = { context_limit: null, can_chat: null, can_disable_thinking: null };
+  const unknown = { context_limit: null, can_chat: null, can_disable_thinking: null, can_see: null };
   const info = (context_length: number) => ({ 'general.architecture': 'test', 'test.context_length': context_length });
   const cases = [
     { name: 'context length of the model architecture', show: { model_info: { ...info(8192), 'vision.context_length': 99 } }, expected: { ...unknown, context_limit: 8192 } },
     { name: 'small context limit', show: { model_info: info(512) }, expected: { ...unknown, context_limit: 512 } },
-    { name: 'embedding-only model', show: { model_info: info(8192), capabilities: ['embedding'] }, expected: { ...unknown, context_limit: 8192, can_chat: false } },
-    { name: 'embedding and completion', show: { capabilities: ['embedding', 'completion'] }, expected: { ...unknown, can_chat: true } },
-    { name: 'unrecognized capability', show: { capabilities: ['custom-feature'] }, expected: unknown },
+    { name: 'embedding-only model', show: { model_info: info(8192), capabilities: ['embedding'] }, expected: { ...unknown, context_limit: 8192, can_chat: false, can_see: false } },
+    { name: 'embedding and completion', show: { capabilities: ['embedding', 'completion'] }, expected: { ...unknown, can_chat: true, can_see: false } },
+    { name: 'vision model', show: { capabilities: ['completion', 'vision'] }, expected: { ...unknown, can_chat: true, can_see: true } },
+    { name: 'unrecognized capability', show: { capabilities: ['custom-feature'] }, expected: { ...unknown, can_see: false } },
     { name: 'provider without metadata', provider: 'openai' as const, show: { model_info: info(8192) }, expected: unknown },
   ];
   let show: object = {};
@@ -140,11 +141,12 @@ test('teaching modes pass runtime parameters and preserve valid citations', asyn
   const instructions: string[] = [];
   t.mock.method(globalThis, 'fetch', async (_url, options) => {
     const request = JSON.parse(String(options?.body));
-    instructions.push(request.messages[0].content);
     assert.equal(request.options.num_ctx, 6144);
+    if (/^(?:你負責檢查|You check whether)/.test(request.messages[0].content)) return Response.json({ message: { content: '{}' } });
+    instructions.push(request.messages[0].content);
     assert.equal(request.options.num_predict, 768);
     assert.equal(request.options.temperature, 0.4);
-    return Response.json({ message: { content: JSON.stringify({ supported: true, answer: 'Answer [S1]', citations: ['S1'] }) } });
+    return Response.json({ message: { content: JSON.stringify({ supported: true, answer: 'Answer [S1]. What do you see?', citations: ['S1'] }) } });
   });
   for (const mode of ['hint', 'concept', 'debug', 'ask'] as const) {
     const reply = await generateAnswer({ question: 'Explain this', history: [], hits: [hit], mode, model: 'test', provider: 'ollama', runtime });
@@ -211,11 +213,11 @@ test('an API name absent from the excerpts leaves the support decision to the mo
 });
 
 test('debug mode can discuss student-defined identifiers absent from the notes', async t => {
-  const fetchMock = t.mock.method(globalThis, 'fetch', async () => Response.json({ message: { content: JSON.stringify({ supported: true, answer: 'Check the split [S1].', citations: ['S1'] }) } }));
+  const fetchMock = t.mock.method(globalThis, 'fetch', async () => Response.json({ message: { content: JSON.stringify({ supported: true, answer: 'Check the split [S1]. What do you see?', citations: ['S1'] }) } }));
   const hit = { id: 'a', document_id: 'd', page: null, position: 0, text: 'Split training and test data before fitting preprocessing.', blocks: [0], section: 'Split', name: 'notes', source_name: 'notes', kind: 'text', original_id: null } as EvidenceRow;
   const reply = await generateAnswer({ question: '請檢查 my_train_data 是否在切分前填補', history: [], hits: [hit], mode: 'debug', model: 'test', provider: 'ollama' });
   assert.equal(reply.status, 'answered');
-  assert.equal(fetchMock.mock.callCount(), 1);
+  assert.equal(fetchMock.mock.callCount(), 2); // the answer, then the judge
 });
 
 test('notes that mention a different source page produce a provenance warning', async t => {

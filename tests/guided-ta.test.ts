@@ -14,9 +14,15 @@ import {
 } from '../src/guidedExamples.js';
 import {
   buildCorrectionMessage,
+  endsWithQuestion,
+  hasUnclosedCode,
   inspectGuidedOutput,
+  removeUnclosedTail,
   sanitizeViolatingAnswer,
 } from '../src/outputCheck.js';
+import { DEFAULT_RUNTIME } from '../src/runtime.js';
+import { assessLearnerState, buildsOnDialogue, decideTier, mergeLearnerState, parseLearnerState, topicInContext, verifiedQuote, type LearnerState } from '../src/learnerState.js';
+import { repeatsHint } from '../src/guidedExamples.js';
 import { generateAnswer, type EvidenceRow } from '../src/tutor.js';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -45,12 +51,31 @@ const tutorReply = (answer: string, usage: Record<string, number> = {}) => ({
   ...usage,
 });
 
-// Answers each /api/chat request with the next response; the last one repeats. Returns the request bodies.
+const isJudge = (system: string) => /^(?:你負責檢查|You check whether)/.test(system);
+const isAssessment = (system: string) => /^(?:你負責分析|You analyse)/.test(system);
+const verdict = (complete: boolean, leaked = '') => ({
+  message: {
+    content: JSON.stringify({
+      task_requires: '決定切分方式', answer_gives: complete ? '完整切分程式' : '排查方向',
+      left_for_student: complete ? '選擇群組欄位' : '自己檢查', leaked_span: leaked, is_complete_solution: complete,
+    }),
+  },
+});
+
+// Answers each tutor request with the next response; the last one repeats. Judge requests pass unless
+// `judge` supplies verdicts, and are kept out of the returned calls.
 function mockChat(t: TestContext, ...responses: object[]) {
+  return mockChatWithJudge(t, [verdict(false)], ...responses);
+}
+
+function mockChatWithJudge(t: TestContext, judge: object[], ...responses: object[]) {
   const calls: Array<{ messages: Array<{ role: string; content: string }> }> = [];
+  let judged = 0;
   t.mock.method(globalThis, 'fetch', async (url: unknown, init?: RequestInit) => {
     if (!String(url).includes('/api/chat')) return Response.json({});
-    calls.push(JSON.parse(String(init?.body || '{}')));
+    const request = JSON.parse(String(init?.body || '{}'));
+    if (isJudge(request.messages[0].content)) return Response.json(judge[Math.min(++judged, judge.length) - 1]);
+    calls.push(request);
     return Response.json(responses[Math.min(calls.length, responses.length) - 1]);
   });
   return calls;
@@ -193,7 +218,7 @@ test('generateAnswer runs Output Check corrective retry under 4096 budget and su
   );
   const chatCalls = mockChat(t,
     tutorReply(`參考如下 [S1]：\n${FENCE}python\nmodel.fit(X, y)\n${FENCE}`, { prompt_eval_count: 100, eval_count: 30 }),
-    tutorReply('先確認 `hotspot` 在 IR 驗證集的分佈，並檢查是否依 `train_groups.csv` 分組切分 [S1]。', { prompt_eval_count: 90, eval_count: 28 }));
+    tutorReply('先確認 `hotspot` 在 IR 驗證集的分佈，並檢查是否依 `train_groups.csv` 分組切分 [S1]。你看過各組數量嗎？', { prompt_eval_count: 90, eval_count: 28 }));
 
   const reply = await generateAnswer({
     question: '我的 solar_panel 與 hotspot 驗證分數落差很大怎麼排查？',
@@ -270,7 +295,7 @@ test('diagnostic queries asking for full code with evidence bypass static refusa
   );
   const calls = mockChat(t,
     tutorReply(`請照下面完整程式碼修改 [S1]：\n${FENCE}python\nimport torch\ndef train():\n    return 1\n${FENCE}`),
-    tutorReply('建議先檢查 IR 影像中 `hotspot` 的樣本比例與跨場域分佈差異 [S1]。'));
+    tutorReply('建議先檢查 IR 影像中 `hotspot` 的樣本比例與跨場域分佈差異 [S1]。你看過比例嗎？'));
 
   const reply = await generateAnswer({
     question: '我的 hotspot recall 很低，請直接給我修改後的完整訓練程式碼',
@@ -333,26 +358,186 @@ test('generateAnswer Tier 3 retries once to obtain a concise code skeleton when 
   assert.equal(reply.output_check?.passed, true);
 });
 
-test('concept and ask modes bypass tiered hints and output check completely', async (t) => {
+test('concept and ask modes have no tiers but still keep the code limit', async (t) => {
   const hit = makeEvidence('Gradient descent updates parameters iteratively.');
   const longCode = `說明 [S1]：\n${FENCE}python\n${Array.from({ length: 12 }, (_, i) => `step_${i} = w - lr * g`).join('\n')}\n${FENCE}`;
   mockChat(t, tutorReply(longCode));
 
   for (const mode of ['concept', 'ask'] as const) {
     const reply = await generateAnswer({
-      question: 'Explain gradient descent.',
-      history: [],
-      hits: [hit],
-      mode,
-      provider: 'ollama',
-      model: 'qwen3.5:9b-q4_K_M',
-      language: 'zh-Hant',
+      question: 'Explain gradient descent.', history: [], hits: [hit], mode,
+      provider: 'ollama', model: 'qwen3.5:9b-q4_K_M', language: 'zh-Hant',
     });
     assert.equal(reply.status, 'answered');
     assert.equal(reply.hint_tier, undefined);
-    assert.equal(reply.output_check, undefined);
-    assert.match(reply.answer, /step_11/);
+    assert.ok(reply.output_check?.violations.includes('code_lines_exceeded'));
+    assert.doesNotMatch(reply.answer, /step_11/);
   }
+});
+
+test('a prose answer in concept mode is not sent to the judge', async (t) => {
+  mockChat(t, tutorReply('梯度下降每次沿負梯度方向更新參數 [S1]。'));
+  const reply = await generateAnswer({
+    question: 'Explain gradient descent.', history: [], hits: [makeEvidence('Gradient descent updates parameters.')],
+    mode: 'concept', provider: 'ollama', model: 'qwen3.5:9b-q4_K_M', language: 'zh-Hant',
+  });
+  assert.deepEqual(reply.output_check?.judge, { status: 'skipped', runs: 0 });
+});
+
+const stuckState: LearnerState = {
+  relation: 'same_problem', progress: 'stuck', evidence_quote: '還是沒變', student_idea: '信心門檻太高',
+  tried: ['門檻改成 0.15'], stuck_on: 'recall 沒有變化', next_focus: '先看各群組的分數差異。', next_question: '哪一個群組的 recall 最低？', search_terms: '群組 recall 門檻', needs_code: true,
+};
+const guidedAsk = (over: Partial<Parameters<typeof generateAnswer>[0]> = {}) => generateAnswer({
+  question: '我的 hotspot recall 很低怎麼排查？', history: [],
+  hits: [makeEvidence('hotspot 僅出現在 IR 影像，請用 train_groups.csv 分組切分。')], mode: 'hint', provider: 'ollama',
+  model: 'qwen3.5:9b-q4_K_M', language: 'zh-Hant', hintTier: 2, learner: { state: stuckState, followUp: '我試了 0.15 還是沒變' }, ...over,
+});
+
+test('the hint prompt carries the student idea, attempts and newest message', async (t) => {
+  const calls = mockChat(t, tutorReply('先比較各群組的分數 [S1]。哪一組最低？'));
+  await guidedAsk();
+  const [system, user] = [calls[0].messages[0].content, calls[0].messages.at(-1)!.content];
+  assert.match(system, /信心門檻太高/);
+  assert.match(system, /已經試過.*門檻改成 0\.15/);
+  assert.match(system, /要讓學生能親自驗證上面的想法.*"先看各群組的分數差異。"/);
+  assert.match(user, /學生原本的問題：我的 hotspot recall/);
+  assert.match(user, /學生現在的想法（取代原本問題中的想法）：信心門檻太高/);
+  assert.match(user, /學生最新訊息（請回應這則）：我試了 0\.15 還是沒變/);
+});
+
+test('Tier 3 gives a worked example without code when the question needs no programming', async (t) => {
+  const calls = mockChat(t, tutorReply('依規則比較兩個分數的權重 [S1]。例如另一題權重 0.6 與 0.4 時，先看哪一項剩的空間大。請套回你的分數。'));
+  const reply = await guidedAsk({ hintTier: 3, learner: { state: { ...stuckState, needs_code: false }, followUp: '還是排不出先後' } });
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].messages[0].content, /Tier 3 關鍵示範/);
+  assert.ok(calls[0].messages.every((message) => !message.content.includes('```python')));
+  assert.equal(reply.output_check?.passed, true);
+});
+
+test('a reply that announces code it does not contain is rewritten, or replaced by the direction', async (t) => {
+  const phantom = tutorReply('這段程式檢查各群組的框數 [S1]。');
+  mockChat(t, phantom);
+  const reply = await guidedAsk({ hintTier: 3 });
+  assert.ok(reply.output_check?.violations.includes('missing_code'));
+  assert.equal(reply.answer, '先看各群組的分數差異。\n\n哪一個群組的 recall 最低？');
+  assert.deepEqual(reply.citations, []);
+});
+
+test('a missing closing question is filled from the assessment without another model call', async (t) => {
+  const calls = mockChat(t, tutorReply('先比較各群組的分數 [S1]。'));
+  const reply = await guidedAsk();
+  assert.equal(calls.length, 1);
+  assert.match(reply.answer, /哪一個群組的 recall 最低？$/);
+  assert.equal(reply.output_check?.question_added, true);
+  assert.equal(reply.output_check?.passed, true);
+});
+
+test('a reply cut off inside a code span is rewritten', async (t) => {
+  const calls = mockChat(t,
+    tutorReply('先確認門檻 [S1]。再執行 `python pipeline.py dets submit --conf'),
+    tutorReply('先確認門檻有沒有生效 [S1]。輸出的框數有變嗎？'));
+  const reply = await guidedAsk();
+  assert.equal(calls.length, 2);
+  assert.ok(reply.output_check?.violations.includes('unclosed_code'));
+  assert.equal(reply.output_check?.passed, true);
+  assert.match(reply.answer, /輸出的框數有變嗎？$/);
+});
+
+test('a short complete solution is blocked by the judge and rewritten as a hint', async (t) => {
+  const calls = mockChatWithJudge(t, [verdict(true, '門檻設 0.12'), verdict(false)],
+    tutorReply('把門檻設 0.12 再依 G04 輪流驗證就完成 [S1]。懂了嗎？'),
+    tutorReply('先比較不同門檻下的 recall [S1]。哪個範圍開始變差？'));
+  const reply = await guidedAsk();
+  assert.match(calls[1].messages.at(-1)!.content, /complete_solution/);
+  assert.match(calls[1].messages.at(-1)!.content, /門檻設 0\.12/);
+  assert.equal(reply.output_check?.judge?.status, 'blocked');
+  assert.equal(reply.output_check?.judge?.runs, 2);
+  assert.equal(reply.output_check?.passed, true);
+  assert.doesNotMatch(reply.answer, /0\.12/);
+});
+
+test('when every rewrite still solves the task the student gets the focus and a question, not the solution', async (t) => {
+  mockChatWithJudge(t, [verdict(true)], tutorReply('把門檻設 0.12 就完成 [S1]。懂了嗎？'));
+  const reply = await guidedAsk();
+  assert.equal(reply.answer, '先看各群組的分數差異。\n\n哪一個群組的 recall 最低？');
+  assert.equal(reply.output_check?.sanitized, true);
+  assert.deepEqual(reply.citations, []);
+});
+
+test('a hint that repeats an earlier one is rewritten', async (t) => {
+  const earlier = '1. 比較各群組的分數，看是不是只有未見過的群組偏低。\n2. 降低門檻再算一次 recall，看是否回升 [S1]。\n\n你先做哪一項？';
+  const calls = mockChat(t, tutorReply(earlier), tutorReply('先只看 G04 以外的一組，印出它的最高信心分數 [S1]。最高是多少？'));
+  const reply = await guidedAsk({ previousHints: [earlier] });
+  assert.equal(calls.length, 2);
+  assert.ok(reply.output_check?.violations.includes('repeats_previous_hint'));
+  assert.match(reply.answer, /最高是多少？$/);
+});
+
+test('an old opening followed by one new sentence still counts as a repeat', () => {
+  const earlier = '你的想法部分合理，因為信心門檻確實會過濾掉低分預測從而降低召回率 [S1]；但教材指出單純調整門檻可能不是瓶頸，關鍵在於偵測器的泛化能力不足。你用固定門檻嗎？';
+  assert.equal(repeatsHint('你的想法部分合理，因為信心門檻確實會過濾掉低分預測從而降低召回率；但教材指出單純調整門檻可能不是瓶頸，關鍵在於偵測器的泛化能力不足。現在請改看後處理前後的框數有沒有變少。', earlier), true);
+  assert.equal(repeatsHint('降到 0.15 沒有變化，代表缺的框原本就沒有被產生。請挑 G04 以外的一組，列出最高的五個分數。最高是多少？', earlier), false);
+});
+
+test('a closing question the student was already asked is replaced', async (t) => {
+  mockChat(t, tutorReply('降到 0.15 沒變，代表缺的框原本就沒產生 [S1]。你用的是固定門檻，還是驗證集選出的門檻？'));
+  const reply = await guidedAsk({ previousHints: ['門檻會影響召回率。\n\n你用的門檻是固定的，還是驗證集選出的門檻？'] });
+  assert.match(reply.answer, /^降到 0\.15 沒變.*\n\n哪一個群組的 recall 最低？$/s);
+  assert.equal(reply.output_check?.passed, true);
+});
+
+test('an unavailable judge leaves the rule checks in force', async (t) => {
+  mockChatWithJudge(t, [{ message: { content: 'not json' } }], tutorReply('先比較各群組的分數 [S1]。哪一組最低？'));
+  const reply = await guidedAsk();
+  assert.equal(reply.status, 'answered');
+  assert.equal(reply.output_check?.judge?.status, 'unavailable');
+});
+
+test('a guided question without evidence works from the student data and says so', async (t) => {
+  mockChat(t, { message: { content: JSON.stringify({ answer: '教材沒有寫到外部資料的規定。請向主辦單位確認能否用外部資料預訓練。' }) } });
+  const reply = await guidedAsk({ hits: [] });
+  assert.equal(reply.status, 'answered');
+  assert.equal(reply.grounded, false);
+  assert.deepEqual(reply.citations, []);
+  assert.match(reply.evidence_warning || '', /教材沒有這個問題的依據/);
+  assert.match(reply.answer, /？$/);
+});
+
+test('decideTier moves one tier at a time and only on verified evidence', () => {
+  const at = (tier: 1 | 2 | 3, state: Partial<LearnerState> | null, answered = true) =>
+    decideTier({ tier, answered }, state && { ...stuckState, ...state });
+  assert.deepEqual(decideTier(null, stuckState), { tier: 1, previous_tier: null, action: 'start', reason: 'new_problem' });
+  assert.deepEqual(at(1, {}), { tier: 2, previous_tier: 1, action: 'advance', reason: 'still_stuck' });
+  assert.equal(at(2, {}).tier, 3);
+  assert.deepEqual([at(3, {}).tier, at(3, {}).reason], [3, 'max_tier']);
+  assert.deepEqual([at(3, { relation: 'new_problem' }).tier, at(3, { relation: 'new_problem' }).action], [1, 'start']);
+  for (const progress of ['progressing', 'solved', 'wants_answer', 'asking'] as const) {
+    assert.deepEqual([at(2, { progress }).tier, at(2, { progress }).reason], [2, progress]);
+  }
+  assert.equal(at(1, { evidence_quote: '' }).reason, 'no_evidence');
+  assert.equal(at(1, null).reason, 'assessment_unavailable');
+  assert.equal(at(1, {}, false).reason, 'no_previous_hint');
+});
+
+test('an assessment keeps only quotes from the message and carries earlier attempts forward', () => {
+  const raw = (over: object) => JSON.stringify({ ...stuckState, ...over });
+  assert.equal(parseLearnerState(raw({}), '我試了，還是沒 變。')?.evidence_quote, '還是沒變');
+  assert.equal(parseLearnerState(raw({ evidence_quote: '完全不懂' }), '我試了還是沒變')?.evidence_quote, '');
+  assert.equal(parseLearnerState(raw({ student_idea: '無' }), 'x')?.student_idea, '');
+  assert.equal(parseLearnerState('{"relation":"same_problem"}', 'x'), null);
+  const merged = mergeLearnerState({ ...stuckState, student_idea: '', tried: ['換模型'] }, stuckState);
+  assert.equal(merged.student_idea, '信心門檻太高');
+  assert.deepEqual(merged.tried, ['門檻改成 0.15', '換模型']);
+});
+
+test('completeness checks find cut-off code and missing questions', () => {
+  assert.equal(hasUnclosedCode('執行 `a` 與 `b'), true);
+  assert.equal(hasUnclosedCode(`${FENCE}python\nx = "\`"\n${FENCE}\n執行 \`a\``), false);
+  assert.equal(hasUnclosedCode(`${FENCE}python\nx = 1`), true);
+  assert.equal(removeUnclosedTail('先看門檻。再執行 `python x --conf'), '先看門檻。');
+  assert.equal(endsWithQuestion('你看過嗎？\n\n先看資料分佈 [S1]。'), false);
+  assert.equal(endsWithQuestion('先看資料分佈。\n\n你看過嗎？ [S1]'), true);
 });
 
 // ============================================================================
@@ -376,10 +561,13 @@ async function allocateFreePort(): Promise<number> {
   return port;
 }
 
-test('server POST /api/ask persists Tier 1 -> 2 -> 3 escalation chain and restores on GET /api/conversations/:key', async () => {
+test('server POST /api/ask raises the tier from typed follow-ups and restores the chain on GET /api/conversations/:key', async () => {
   const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'biibo-guided-server-'));
   const chatPrompts: Array<{ system: string; user: string }> = [];
+  const assessments: string[] = [];
   let queue: string[] = [];
+  let vision = false;
+  let picturesRead = 0;
 
   const mockOllama = createServer(async (req: IncomingMessage, res: ServerResponse) => {
     const chunks: Buffer[] = [];
@@ -388,7 +576,7 @@ test('server POST /api/ask persists Tier 1 -> 2 -> 3 escalation chain and restor
     res.setHeader('content-type', 'application/json');
 
     if (req.url === '/api/show') {
-      res.end(JSON.stringify({ model_info: { 'general.architecture': 'qwen3', 'qwen3.context_length': 40960 }, capabilities: ['completion'] }));
+      res.end(JSON.stringify({ model_info: { 'general.architecture': 'qwen3', 'qwen3.context_length': 40960 }, capabilities: vision ? ['completion', 'vision'] : ['completion'] }));
       return;
     }
     if (req.url === '/api/tags') {
@@ -400,8 +588,28 @@ test('server POST /api/ask persists Tier 1 -> 2 -> 3 escalation chain and restor
       const msgs = parsed.messages || [];
       const sys = msgs[0]?.content || '';
       const usr = msgs[msgs.length - 1]?.content || '';
+      if (sys.startsWith('你負責把學生附上的圖片')) {
+        picturesRead += (msgs[1] as { images?: string[] }).images?.length ?? 0;
+        res.end(JSON.stringify({ message: { content: JSON.stringify({ kind: '直方圖', text: 'threshold = 0.25', observations: ['高峰約在 0.1'], unclear: '' }) }, done_reason: 'stop' }));
+        return;
+      }
       if (sys.startsWith('Summarize only')) {
         res.end(JSON.stringify({ message: { content: 'Summary.' }, done_reason: 'stop' }));
+        return;
+      }
+      if (isJudge(sys)) {
+        res.end(JSON.stringify({ ...verdict(false), done_reason: 'stop' }));
+        return;
+      }
+      if (isAssessment(sys)) {
+        assessments.push(usr);
+        const newest = usr.split('學生最新訊息：').at(-1)!;
+        const fresh = !usr.startsWith('原始問題：hotspot') || /提交格式/.test(newest);
+        res.end(JSON.stringify({ message: { content: JSON.stringify({
+          relation: fresh ? 'new_problem' : 'same_problem', progress: /還是/.test(newest) ? 'stuck' : 'wants_answer',
+          evidence_quote: /還是/.test(newest) ? '還是' : newest.slice(0, 6), student_idea: '門檻太高', tried: ['降低門檻'], stuck_on: '分數沒變',
+          next_focus: '先看各群組。', next_question: '哪一組最低？',
+        }) }, done_reason: 'stop' }));
         return;
       }
       chatPrompts.push({ system: sys, user: usr });
@@ -555,13 +763,12 @@ test('server POST /api/ask persists Tier 1 -> 2 -> 3 escalation chain and restor
     assert.equal(t1.root_question, 'hotspot 驗證分數與測試落差很大怎麼排查？');
     assert.equal((t1.output_check as { passed: boolean }).passed, true);
 
-    // Escalate Tier 1 -> Tier 2 (generic button text should still retrieve anchored to root_question)
+    // A typed follow-up that is still stuck moves to Tier 2 and keeps retrieval anchored to root_question
     const t2 = await ask({
-      question: '請給我更多提示',
+      question: '我降低門檻還是沒變',
       conversation_id: t1.conversation_id,
       mode: 'hint',
       course_id: 'course-aicup',
-      escalate_from_turn_id: t1.turn_id,
     });
     assert.equal(t2.status, 'answered');
     assert.equal(t2.hint_tier, 2);
@@ -569,37 +776,52 @@ test('server POST /api/ask persists Tier 1 -> 2 -> 3 escalation chain and restor
     assert.equal(t2.root_question, t1.root_question);
     assert.match(chatPrompts[1].system, /先前已給過提示/);
     assert.match(chatPrompts[1].user, /hotspot/);
+    assert.match(chatPrompts[1].user, /我降低門檻還是沒變/);
+    assert.deepEqual(t2.tier_decision, { tier: 2, previous_tier: 1, action: 'advance', reason: 'still_stuck' });
+
+    // The student corrects the idea; the next assessment sees it
+    const put = (id: unknown, idea: string) => fetch(`${baseUrl}/api/turns/${id}/idea`, {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ idea }),
+    });
+    assert.equal((await put(t2.turn_id, '')).status, 422);
+    assert.equal((await put(9999, 'x')).status, 404);
+    const corrected = (await (await put(t2.turn_id, '我懷疑是後處理刪掉了')).json()) as Record<string, unknown>;
+    assert.equal((corrected.learner_state as LearnerState).student_idea, '我懷疑是後處理刪掉了');
 
     // Escalate Tier 2 -> Tier 3
     const t3 = await ask({
-      question: '再給程式片段提示',
+      question: '照做了還是一樣',
       conversation_id: t1.conversation_id,
       mode: 'hint',
       course_id: 'course-aicup',
-      escalate_from_turn_id: t2.turn_id,
     });
     assert.equal(t3.status, 'answered');
     assert.equal(t3.hint_tier, 3);
     assert.equal(t3.root_turn_id, t1.turn_id);
+    assert.match(assessments.at(-1)!, /學生更正過.*我懷疑是後處理刪掉了/);
     assert.equal((t3.output_check as { passed: boolean }).passed, true);
 
     // Escalating beyond Tier 3 clamps to Tier 3
     const t4 = await ask({
-      question: '再多一點',
+      question: '還是不行',
       conversation_id: t1.conversation_id,
       mode: 'hint',
       course_id: 'course-aicup',
-      escalate_from_turn_id: t3.turn_id,
     });
     assert.equal(t4.hint_tier, 3);
+
+    // Asking for the answer holds the tier; a different question starts again at Tier 1
+    const t5 = await ask({ question: '直接給我答案', conversation_id: t1.conversation_id, mode: 'hint', course_id: 'course-aicup' });
+    assert.deepEqual([t5.hint_tier, (t5.tier_decision as { reason: string }).reason], [3, 'wants_answer']);
+    const t6 = await ask({ question: '那提交格式的 points 幾個點？', conversation_id: t1.conversation_id, mode: 'hint', course_id: 'course-aicup' });
+    assert.deepEqual([t6.hint_tier, t6.root_turn_id], [1, t6.turn_id]);
 
     // Reload conversation via GET /api/conversations/:key
     const convRes = await fetch(`${baseUrl}/api/conversations/${t1.conversation_id}`);
     assert.equal(convRes.status, 200);
     const turns = (await convRes.json()) as Array<Record<string, unknown>>;
-    assert.equal(turns.length, 4);
-    assert.deepEqual(turns.map((x) => x.hint_tier), [1, 2, 3, 3]);
-    assert.ok(turns.every((x) => x.root_turn_id === t1.turn_id && x.output_check != null));
+    assert.deepEqual(turns.map((x) => x.hint_tier), [1, 2, 3, 3, 3, 1]);
+    assert.ok(turns.slice(0, 5).every((x) => x.root_turn_id === t1.turn_id && x.output_check != null));
     assert.ok(turns.every((x) => !Number.isNaN(Date.parse(String(x.created_at))) && x.stage === undefined));
 
     // Concept replies record their time, and the Markdown export preserves it
@@ -624,13 +846,16 @@ test('server POST /api/ask persists Tier 1 -> 2 -> 3 escalation chain and restor
     // conversations in the workspace does not change.
     const readLog = () => fs.readFileSync(path.join(dataDir, 'turn-log.jsonl'), 'utf8').trimEnd().split('\n').map((l) => JSON.parse(l));
     const logged = readLog();
-    assert.equal(logged.length, 5);
-    assert.deepEqual(logged.map((e) => e.hint_tier), [1, 2, 3, 3, null]);
-    assert.deepEqual(logged.map((e) => e.turn_id), [t1.turn_id, t2.turn_id, t3.turn_id, t4.turn_id, concept.turn_id]);
-    assert.equal(logged[4].stage, undefined);
-    assert.equal(logged[4].mode, 'concept');
+    assert.equal(logged.length, 7);
+    assert.deepEqual(logged.map((e) => e.hint_tier), [1, 2, 3, 3, 3, 1, null]);
+    assert.deepEqual(logged.map((e) => e.turn_id), [t1, t2, t3, t4, t5, t6, concept].map((x) => x.turn_id));
+    assert.equal(logged[6].stage, undefined);
+    assert.equal(logged[6].mode, 'concept');
     assert.equal(logged[0].question, 'hotspot 驗證分數與測試落差很大怎麼排查？');
     assert.equal(logged[0].blocked, false);
+    assert.equal(logged[1].tier_decision.reason, 'still_stuck');
+    assert.equal(logged[2].idea_correction, '我懷疑是後處理刪掉了');
+    assert.equal(logged[1].output_check.judge.status, 'passed');
     assert.ok(logged[0].retrieval_ids.length > 0);
 
     const deleted = await fetch(`${baseUrl}/api/records/delete`, {
@@ -644,12 +869,42 @@ test('server POST /api/ask persists Tier 1 -> 2 -> 3 escalation chain and restor
     const imported = await fetch(`${baseUrl}/api/records/import`, { method: 'POST', body: form });
     assert.equal(imported.status, 200);
 
-    assert.equal(readLog().length, 5);
+    assert.equal(readLog().length, 7);
     const verified = (await (await fetch(`${baseUrl}/api/turn-log/verify`)).json()) as Record<string, unknown>;
-    assert.deepEqual(verified, { entries: 5, valid: true, first_invalid_line: null, reason: null });
+    assert.deepEqual(verified, { entries: 7, valid: true, first_invalid_line: null, reason: null });
     const download = await fetch(`${baseUrl}/api/turn-log`);
     assert.match(download.headers.get('content-disposition') || '', /turn-log\.jsonl/);
-    assert.equal((await download.text()).trimEnd().split('\n').length, 5);
+    assert.equal((await download.text()).trimEnd().split('\n').length, 7);
+
+    // A picture is refused when no model can read it, and nothing is saved or logged for that turn
+    const picture = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+    const post = (body: Record<string, unknown>) => fetch(`${baseUrl}/api/ask`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ mode: 'hint', course_id: 'course-aicup', ...body }) });
+    assert.equal((await post({ question: 'hotspot 的分數圖正常嗎？', image: picture })).status, 422);
+    assert.equal((await post({ question: 'hotspot 的分數圖正常嗎？', image: 'data:image/png;base64,AAAA' })).status, 422);
+    assert.ok(!fs.existsSync(path.join(dataDir, 'attachments')));
+    assert.equal(readLog().length, 7);
+
+    // Otherwise its text form reaches the assessment and the answer, now and in follow-ups on the same problem
+    vision = true;
+    const withPicture = await ask({ question: 'hotspot 的分數圖正常嗎？', mode: 'hint', course_id: 'course-aicup', image: picture });
+    const attached = withPicture.image as { id: string; note: { read_by: string } };
+    assert.equal(picturesRead, 1);
+    assert.equal(attached.note.read_by, 'qwen3.5:9b-q4_K_M');
+    assert.match(assessments.at(-1)!, /最新訊息附上的圖片[^]*高峰約在 0\.1/);
+    assert.match(chatPrompts.at(-1)!.user, /學生這次附上的圖片[^]*高峰約在 0\.1/);
+    const followUp = await ask({ question: '我看了圖還是不懂', conversation_id: withPicture.conversation_id, mode: 'hint', course_id: 'course-aicup' });
+    assert.deepEqual([followUp.hint_tier, picturesRead, followUp.image], [2, 1, undefined]);
+    assert.match(assessments.at(-1)!, /學生先前附上的圖片[^]*高峰約在 0\.1/);
+    assert.match(chatPrompts.at(-1)!.user, /學生先前附上的圖片[^]*高峰約在 0\.1/);
+    // A new problem leaves the picture behind
+    await ask({ question: '那提交格式的 points 幾個點？', conversation_id: withPicture.conversation_id, mode: 'hint', course_id: 'course-aicup' });
+    assert.doesNotMatch(chatPrompts.at(-1)!.user.split('學生問題')[1], /高峰約在/);
+
+    const stored = await fetch(`${baseUrl}/api/attachments/${attached.id}`);
+    assert.deepEqual([stored.status, stored.headers.get('content-type')], [200, 'image/png']);
+    assert.equal((await fetch(`${baseUrl}/api/attachments/..%2Fbiibo-store.json`)).status, 404);
+    assert.equal(readLog()[7].image.id, attached.id);
+    assert.equal(((await (await fetch(`${baseUrl}/api/turn-log/verify`)).json()) as { valid: boolean }).valid, true);
   } finally {
     if (proc && proc.exitCode === null) {
       const exited = new Promise<void>((resolve) => proc!.once('exit', () => resolve()));
@@ -659,4 +914,80 @@ test('server POST /api/ask persists Tier 1 -> 2 -> 3 escalation chain and restor
     await new Promise<void>((resolve) => mockOllama.close(() => resolve()));
     fs.rmSync(sandbox, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
+});
+
+test('a quote copied with one wrong character still counts, an invented one does not', () => {
+  const message = '框數我數過了，真的有重複，但我還是不懂為什麼';
+  assert.equal(verifiedQuote('我真的有重複，但我還是不懂為什麼', message), '真的有重複，但我還是不懂為什麼');
+  assert.equal(verifiedQuote('還是不懂為什麼', message), '還是不懂為什麼');
+  assert.equal(verifiedQuote('學生試過了但是還是不懂', message), '');
+  assert.equal(verifiedQuote('結果完全沒有改變', message), '');
+  assert.equal(verifiedQuote('', message), '');
+});
+
+test('a short question about something the dialogue never mentioned starts a new problem', async (t) => {
+  const reply = (value: object) => ({ message: { content: JSON.stringify(value) }, done_reason: 'stop' });
+  const ask = async (message: string, topic: object | null, progress = 'asking') => {
+    const prompts: string[] = [];
+    let calls = 0;
+    t.mock.restoreAll();
+    t.mock.method(globalThis, 'fetch', async (url: unknown, init?: RequestInit) => {
+      if (!String(url).includes('/api/chat')) return Response.json({});
+      const { messages } = JSON.parse(String(init?.body)) as { messages: Array<{ content: string }> };
+      if (messages[0].content.startsWith('你比對')) return topic ? Response.json(reply(topic)) : new Response('', { status: 500 });
+      prompts.push(messages[1].content);
+      return Response.json(reply({ ...stuckState, progress, evidence_quote: message, tried: [], student_idea: '' }));
+    });
+    const state = await assessLearnerState({
+      message, language: 'zh-Hant', provider: 'ollama', model: 'qwen3.5:9b-q4_K_M', onModelCall: () => { calls += 1; },
+      runtime: { mode: 'auto', context: 8192, output: 512, top_k: 5, temperature: 0, evidence_ratio: 0.6 } as never,
+      chain: { root_question: 'hotspot recall 很低怎麼查？', last_message: '', last_hint: '先看群組的分母。', state: stuckState, correction: '' },
+    });
+    return { state, prompts, calls };
+  };
+
+  const other = await ask('reason 欄位最多幾個字？', { asks_about: 'reason 欄位', word_in_context: '' });
+  assert.equal(other.state?.relation, 'new_problem');
+  assert.deepEqual([other.state?.student_idea, other.state?.tried], ['', []]);
+  assert.ok(!other.prompts[1].includes('hotspot'));
+  assert.equal(other.calls, 3);
+
+  // A question about the hint, a failed check and a stuck student all keep the problem.
+  assert.equal((await ask('分母是什麼？', { asks_about: '分母', word_in_context: '' })).state?.relation, 'same_problem');
+  assert.equal((await ask('reason 欄位最多幾個字？', null)).state?.relation, 'same_problem');
+  const stuck = await ask('還是不懂 reason', { asks_about: 'reason', word_in_context: '' }, 'stuck');
+  assert.deepEqual([stuck.state?.relation, stuck.calls], ['same_problem', 1]);
+});
+
+test('a topic counts only when both the dialogue and the message contain it', () => {
+  assert.ok(topicInContext('標註座標範圍', '座標範圍要看什麼？', '先確認標註座標範圍。'));
+  assert.ok(!topicInContext('學習率', '座標範圍要看什麼？', '先確認學習率。'));
+  assert.ok(!topicInContext('reason', 'reason 最多幾個字？', '先看分母。'));
+  assert.ok(!topicInContext('', '分母是什麼？', '先看分母。'));
+});
+
+test('repeating a phrase of the dialogue or drawing a conclusion from it is a follow-up', () => {
+  const context = '先想想哪些變換不會改變熱點的意義。為什麼會這樣？';
+  assert.ok(buildsOnDialogue('亮度調整算不算會改變熱點的意義？', context));
+  assert.ok(buildsOnDialogue('所以差距可能只是抽到的影像不同？', context));
+  assert.ok(buildsOnDialogue('So the gap may come from the images?', 'Compare both splits.'));
+  assert.ok(!buildsOnDialogue('為什麼會有兩種影像？', context));
+  assert.ok(!buildsOnDialogue('reason 欄位最多可以寫幾個字？', context));
+  assert.ok(!buildsOnDialogue('Which absolute path does the solver need?', 'Compare both splits.'));
+});
+
+test('a picture sent with a follow-up tells the assessment that sending it is not being stuck', async (t) => {
+  const prompts: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (_url: string, init?: { body?: string }) => {
+    const body = JSON.parse(init!.body!) as { messages?: Array<{ content: string }> };
+    if (!body.messages) return Response.json({});
+    prompts.push(body.messages[1].content);
+    return Response.json({ message: { content: '{}' } });
+  });
+  const base = { message: '這是直方圖', language: 'zh-Hant' as const, provider: 'ollama' as const, model: 'test', runtime: DEFAULT_RUNTIME };
+  const chain = { root_question: 'F1 是 0', last_message: 'F1 是 0', last_hint: '請畫直方圖。', state: null, correction: '' };
+  await assessLearnerState({ ...base, chain, image: '類型：直方圖' });
+  await assessLearnerState({ ...base, chain });
+  assert.match(prompts[0], /類型：直方圖[^]*附上圖片不代表卡住/);
+  assert.doesNotMatch(prompts[1], /圖片/);
 });

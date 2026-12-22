@@ -1,6 +1,9 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import type { ImageNote } from './imageNote.js';
+import type { LearnerState, TierDecision } from './learnerState.js';
+import type { OutputJudgeMeta } from './outputCheck.js';
 
 // Append-only record of every tutor turn (auto-saves time; no editing).
 // The app only ever appends to this file: deleting or importing conversations in the
@@ -24,8 +27,19 @@ export interface TurnLogFields {
   answer: string;
   retrieval_ids: string[];
   citations: Array<{ label: string; document_id: string; page: number | null }>;
-  output_check: { passed: boolean; retries_used: number; sanitized: boolean; violations: string[] } | null;
+  output_check: {
+    passed: boolean; retries_used: number; sanitized: boolean; violations: string[];
+    judge?: OutputJudgeMeta; question_added?: boolean;
+  } | null;
   blocked: boolean;
+  // Absent from entries written before tiers became automatic.
+  learner_state?: LearnerState | null;
+  tier_decision?: TierDecision | null;
+  idea_correction?: string | null;
+  grounded?: boolean;
+  timings?: Record<string, number>;
+  /** Attached picture: its content hash and what the model read from it. */
+  image?: { id: string; note: ImageNote };
 }
 
 export interface TurnLogEntry extends TurnLogFields {
