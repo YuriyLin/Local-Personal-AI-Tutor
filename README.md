@@ -162,6 +162,23 @@ node --env-file=.env --import tsx server.ts
 
 The `npm run start` / `bun run start` scripts do not explicitly load `.env`; do not assume values in the file are active with those commands. Alternatively, export environment variables in the shell before starting. Existing process environment variables take precedence over values in `.env`.
 
+### Desktop App (Windows & macOS)
+
+BIIBO can also be packaged as a normal desktop app, so other people do not need Node.js or a terminal to run it. Ollama and MinerU are not included: install [Ollama](https://ollama.com) separately, or enter a cloud API key in Settings. If the selected Ollama model is missing, BIIBO shows the command that downloads it.
+
+```bash
+bun install --frozen-lockfile   # in the project root
+cd desktop
+npm ci
+npm run win                     # on Windows: desktop/dist/installers/BIIBO-<version>-win-x64.exe
+npm run mac                     # on a Mac: one .dmg for Apple silicon (arm64) and one for Intel (x64)
+```
+
+Without a Mac, run the **Desktop installers** workflow on GitHub Actions and download the `.dmg` files from the finished run.
+
+- **First launch:** the installers are not signed with a paid certificate. On Windows choose **More info → Run anyway**. On macOS try to open the app once, then choose **System Settings → Privacy & Security → Open Anyway**.
+- **Your data:** the app starts with an empty library of its own, separate from the `data/` folder of this project. It is in `%APPDATA%\BIIBO\library` on Windows and `~/Library/Application Support/BIIBO/library` on macOS (**File → Show my data folder**). Uninstalling the app keeps it.
+
 ### Self-Test Quiz, Weakness Tracking & Study Planning
 
 Quiz history and its derived weakness profile are stored separately in `BIIBO_DATA_DIR` (default `./data`). Quiz generation, note drafts, missed question review, and calendar study planning all use the provider and model selected in Tutor Settings, including CLI engines. The selected provider receives relevant material excerpts, brief concept tags from active weaknesses for quiz generation and note drafts, weekly mistake counts/tags for study planning, and a short summary of the selected attempt for missed question review. Submissions are graded locally without calling a model. Completed results survive a restart. An unsubmitted quiz expires on restart. Two consecutive quizzes with all answers correct for a previously missed concept mark it mastered; you can also mark one mastered manually. A later mistake reactivates it. The **Weaknesses & quiz history** tab lists active weaknesses and past results for the current material. It can start a three-question review focused on one concept, delete a result, or clear that material's history after confirmation. Clearing history also removes the weaknesses derived from it. Calendar review suggestions can prefill an event for you to check and save. Weakness summaries use conservative UTF-8 byte limits rather than exact model token counts. If the frontend reports that quiz history is unavailable, restart the BIIBO backend and generate a new quiz.

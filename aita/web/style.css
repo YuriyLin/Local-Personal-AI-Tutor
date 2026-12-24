@@ -3048,6 +3048,18 @@ input[type="checkbox"] { width: 1.05rem; height: 1.05rem; min-height: auto; acce
   font-size: 0.79rem;
 }
 
+.model-setup-command {
+  padding: 0.4rem 0.6rem;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  color: var(--ink-primary);
+  font-family: var(--font-mono);
+  font-size: 0.8rem;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
 /* Reader Self-Test Button & Mid-Quiz Paused Floating Bar */
 .reader-quiz-btn {
   display: inline-flex;

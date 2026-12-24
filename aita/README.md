@@ -162,6 +162,23 @@ node --env-file=.env --import tsx server.ts
 
 `npm run start`／`bun run start` 腳本沒有明確載入 `.env`，使用這些指令時不要假設檔案內容已生效；也可先在終端機設定環境變數再啟動。程序中已存在的環境變數優先於 `.env`。
 
+### 桌面版（Windows 與 macOS）
+
+BIIBO 也能打包成一般的桌面程式，其他人不需要 Node.js 或終端機就能使用。安裝檔不包含 Ollama 和 MinerU：請另外安裝 [Ollama](https://ollama.com)，或在設定填入雲端 API 金鑰。選用的 Ollama 模型還沒下載時，BIIBO 會顯示下載指令。
+
+```bash
+bun install --frozen-lockfile   # 在專案根目錄執行
+cd desktop
+npm ci
+npm run win                     # Windows 上執行：desktop/dist/installers/BIIBO-<版本>-win-x64.exe
+npm run mac                     # Mac 上執行：Apple 晶片（arm64）與 Intel（x64）各一個 .dmg
+```
+
+沒有 Mac 時，可在 GitHub Actions 執行 **Desktop installers**，完成後從該次執行下載 `.dmg`。
+
+- **第一次開啟**：安裝檔沒有付費簽章。Windows 請按 **「其他資訊 → 仍要執行」**；macOS 請先試著開啟一次，再到 **「系統設定 → 隱私權與安全性 → 強制打開」**。
+- **你的資料**：桌面版有自己的教材庫，一開始是空的，和這個專案的 `data/` 分開。Windows 位於 `%APPDATA%\BIIBO\library`，macOS 位於 `~/Library/Application Support/BIIBO/library`（**檔案 → 開啟資料存放位置**）。解除安裝後資料仍會保留。
+
 ### 課後自測、弱點追蹤與智慧排程
 
 課後自測、筆記草稿、錯題回問與行事曆智慧排程皆使用助教設定中所選定的引擎與模型，支援 CLI。選定的引擎會收到相關教材摘錄；出題與筆記草稿會附上待加強觀念的精簡觀念標籤，智慧排程會附上每週錯題統計與短標籤，錯題回問則會加上選取的單題作答摘要。交卷由後端直接批改，完成的測驗和弱點分別存在 `BIIBO_DATA_DIR`（預設 `./data`）下的兩個 JSON 檔案。重啟後可在「弱點與測驗紀錄」分頁查看目前教材的待加強觀念、針對單一觀念出三題、手動標記已掌握、檢視或刪除紀錄，也可經確認清除這份教材的全部歷史；清除後相關弱點會重算並移除。未交卷的測驗在重啟後需重新出題。同一觀念連續兩份測驗都答對後會自動標記已掌握，再次答錯會列回待加強觀念。智慧排程的複習建議可帶入行事曆事件草稿，由使用者確認再儲存。

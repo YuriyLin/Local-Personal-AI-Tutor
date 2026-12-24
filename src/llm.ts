@@ -1095,7 +1095,12 @@ function invokeCli(provider: CliProvider, args: string[], input: string, timeout
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'biibo-cli-'));
   return new Promise((resolve, reject) => {
     const child = spawn(executable.bin, [...executable.leadingArgs, ...args], {
-      cwd, shell: false, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env: buildMinimalCliEnv(provider),
+      cwd, shell: false, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
+      env: {
+        ...buildMinimalCliEnv(provider),
+        // In the desktop app this process is Electron, which runs a script only when told to act as Node.
+        ...(process.versions.electron && executable.bin === process.execPath ? { ELECTRON_RUN_AS_NODE: '1' } : {}),
+      },
     });
     let stdout = '';
     let stderr = '';

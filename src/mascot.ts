@@ -3,7 +3,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { GoogleGenAI } from '@google/genai';
 
-const ASSETS_DIR = path.resolve(process.cwd(), 'aita', 'web', 'assets');
+const ASSETS_DIR = path.resolve(process.env.BIIBO_APP_ROOT || process.cwd(), 'aita', 'web', 'assets');
 
 export interface MascotClipSpec {
   id: 'readerIdle' | 'tutorWelcome' | 'tutorThinking' | 'libraryIdle' | 'syllabusScan';

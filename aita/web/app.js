@@ -1494,7 +1494,40 @@ function providerDisplayName(providerId) {
   return fallback[providerId] || providerId || "AI";
 }
 
+/** Whether Ollama runs but does not have the selected model. Ollama lists a model without a tag as ":latest". */
+function ollamaModelMissing() {
+  if (state.provider !== "ollama" || !state.modelOnline || !state.modelName) return false;
+  const downloaded = findEngine("ollama")?.detected_models || [];
+  return !downloaded.includes(state.modelName) && !downloaded.includes(`${state.modelName}:latest`);
+}
+
+/** Says what to do when the local model cannot answer yet, before the first question fails. */
+function renderModelSetup() {
+  const box = $("model-setup");
+  $("model-setup-recheck").disabled = state.modelOnline === null;
+  // The notice stays as it is while checking again.
+  if (state.modelOnline === null) return;
+  const missing = ollamaModelMissing();
+  box.hidden = !(state.provider === "ollama" && (missing || !state.modelOnline));
+  if (box.hidden) return;
+  const others = findEngine("ollama")?.detected_models?.length;
+  $("model-setup-title").textContent = missing
+    ? (english() ? "The model is not downloaded yet" : "還沒有下載模型")
+    : (english() ? "Ollama is not running" : "找不到 Ollama");
+  $("model-setup-text").textContent = !missing
+    ? (english() ? "Start Ollama, then check again. You can also choose a cloud model in the settings."
+      : "請先啟動 Ollama，再按「重新偵測」。也可以在模型設定改用雲端模型。")
+    : others
+      ? (english() ? `Ollama does not have ${state.modelName}. Choose a model you already have in the settings, or run this command in a terminal:`
+        : `Ollama 裡沒有 ${state.modelName}。可以在模型設定改選已下載的模型，或在終端機執行：`)
+      : (english() ? `Ollama does not have ${state.modelName}. Run this command in a terminal, then check again:`
+        : `Ollama 裡沒有 ${state.modelName}。請在終端機執行這行指令，完成後按「重新偵測」：`);
+  $("model-setup-command").textContent = `ollama pull ${state.modelName}`;
+  $("model-setup-command").hidden = $("model-setup-copy").hidden = !missing;
+}
+
 function renderModelBadge() {
+  renderModelSetup();
   const badge = $("model-status-badge");
   const text = $("model-status-text");
   if (!badge || !text) return;
@@ -1507,6 +1540,9 @@ function renderModelBadge() {
   } else if (state.modelOnline && state.modelCanChat === false) {
     badge.dataset.state = "offline";
     text.textContent = `${label} · ${tr("不支援文字生成")}`;
+  } else if (ollamaModelMissing()) {
+    badge.dataset.state = "offline";
+    text.textContent = `${label} · ${tr("尚未下載")}`;
   } else if (state.modelOnline) {
     const group = findEngine(state.provider)?.group;
     badge.dataset.state = group === "cli" || group === "cloud" ? "untested" : "online";
@@ -2344,6 +2380,17 @@ window.openSettings = openSettings;
 $("settings-open").addEventListener("click", () => openSettings());
 $("settings-dialog").addEventListener("close", () => { $("cloud-key").value = ""; });
 $("model-status-badge")?.addEventListener("click", () => openSettings());
+$("model-setup-settings").addEventListener("click", () => openSettings());
+$("model-setup-recheck").addEventListener("click", async () => {
+  await checkModelStatus();
+  if (!$("model-setup").hidden) $("model-setup-recheck").focus();
+});
+$("model-setup-copy").addEventListener("click", async event => {
+  const copy = event.currentTarget;
+  if (!await copyPlainText($("model-setup-command").textContent)) return;
+  copy.textContent = tr("已複製");
+  window.setTimeout(() => { copy.textContent = tr("複製指令"); }, 1600);
+});
 $("refresh-models").onclick = () => detectModels(true);
 
 bindForm("settings-form", async () => {

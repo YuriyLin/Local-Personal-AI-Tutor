@@ -73,7 +73,8 @@ import {
 import { clearRetrievalCaches, courseEvidence, courseHistory, evidenceRows, expandPageEvidence, expandTextEvidence, generateAnswer, policyQuestion, retrieve, retrieveWithRetry, searchQuery } from './src/tutor.js';
 import { embeddingModel, mineruUrl, MODEL_RELIABILITY_CAUTIONS, normalizeMineruUrl } from './src/config.js';
 
-const ROOT = process.cwd();
+// The desktop app keeps its program files apart from the working directory, which holds the user's data/.
+const ROOT = process.env.BIIBO_APP_ROOT || process.cwd();
 const WEB_DIR = path.join(ROOT, 'aita', 'web');
 const KATEX_DIR = path.join(ROOT, 'node_modules', 'katex', 'dist');
 const PDFJS_DIR = path.join(ROOT, 'node_modules', 'pdfjs-dist');
@@ -2402,20 +2403,28 @@ if (chunkMigration.migrated) {
   console.log(`[vectors] Loaded ${store.vectors.size} cached embeddings from local binary store.`);
 }
 
-app.listen(PORT, HOST, () => {
+const desktop = process.env.BIIBO_DESKTOP === '1' && Boolean(process.send);
+
+app.listen(PORT, HOST, (err) => {
+  if (err) throw err;
   console.log(`AITA server running on http://${HOST}:${PORT}`);
+  if (desktop) process.send?.('ready');
 });
 
-for (const sig of ['SIGINT', 'SIGTERM'] as const) {
-  process.on(sig, () => {
-    try {
-      persistStoreNow();
-      saveVectorCacheNow();
-      flushQuizHistory();
-    } catch (err) {
-      console.error('[store] Failed to save on shutdown:', err);
-      process.exit(1);
-    }
-    process.exit(0);
-  });
+function saveAndExit(): void {
+  try {
+    persistStoreNow();
+    saveVectorCacheNow();
+    flushQuizHistory();
+  } catch (err) {
+    console.error('[store] Failed to save on shutdown:', err);
+    process.exit(1);
+  }
+  process.exit(0);
+}
+for (const sig of ['SIGINT', 'SIGTERM'] as const) process.on(sig, saveAndExit);
+if (desktop) {
+  // Windows cannot signal a child process to stop, so the desktop window asks over IPC. Losing it means the window is gone.
+  process.on('message', (message) => { if (message === 'shutdown') saveAndExit(); });
+  process.once('disconnect', saveAndExit);
 }

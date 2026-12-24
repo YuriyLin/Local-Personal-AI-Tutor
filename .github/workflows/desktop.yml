@@ -1,0 +1,44 @@
+# Builds the desktop installers. The macOS one can only be made on a Mac, which GitHub provides here.
+# It runs for pull requests that touch the desktop app, or from the Actions tab ("Run workflow").
+# Download the installers from the finished run.
+name: Desktop installers
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths: ['desktop/**', '.github/workflows/desktop.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, target: win, program: dist/installers/win-unpacked/resources/program, app: dist/installers/win-unpacked/BIIBO.exe }
+          - { os: macos-latest, target: mac, program: dist/installers/mac-arm64/BIIBO.app/Contents/Resources/program, app: dist/installers/mac-arm64/BIIBO.app/Contents/MacOS/BIIBO }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with: { node-version: 24 }
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile
+      - run: npm ci
+        working-directory: desktop
+      - run: npm run ${{ matrix.target }}
+        working-directory: desktop
+      - name: Start the packaged server and open its pages
+        working-directory: desktop
+        run: node check.js "${{ matrix.app }}" "${{ matrix.program }}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: BIIBO-${{ matrix.target }}
+          path: |
+            desktop/dist/installers/*.exe
+            desktop/dist/installers/*.dmg
+          if-no-files-found: error
+          retention-days: 14

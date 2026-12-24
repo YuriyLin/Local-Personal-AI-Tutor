@@ -549,6 +549,9 @@ AI 模型引擎|AI model engine
 已偵測 CLI|CLI detected
 已設定金鑰|Key configured
 未就緒|Not ready
+尚未下載|Not downloaded
+複製指令|Copy command
+模型設定|Model settings
 課程管理|Courses
 學期|Term
 學期開學日|First day of term

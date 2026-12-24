@@ -1,0 +1,44 @@
+{
+  "name": "biibo-desktop",
+  "productName": "BIIBO",
+  "version": "1.0.0",
+  "description": "BIIBO, a local-first personal AI tutor and course workspace",
+  "author": "YuriyLin",
+  "private": true,
+  "type": "module",
+  "main": "main.js",
+  "scripts": {
+    "stage": "node stage.js",
+    "win": "node stage.js && electron-builder --win --publish never",
+    "mac": "node stage.js && electron-builder --mac --publish never"
+  },
+  "devDependencies": {
+    "electron": "45.8.2",
+    "electron-builder": "26.18.0",
+    "esbuild": "^0.28.0"
+  },
+  "build": {
+    "appId": "io.github.yuriylin.biibo",
+    "icon": "icon.png",
+    "directories": { "output": "dist/installers" },
+    "files": ["main.js", "package.json"],
+    "extraResources": [
+      { "from": "dist/program", "to": "program" },
+      { "from": "dist/program/node_modules", "to": "program/node_modules" }
+    ],
+    "electronLanguages": ["en", "en-US", "zh-TW", "zh_TW"],
+    "artifactName": "BIIBO-${version}-${os}-${arch}.${ext}",
+    "win": { "target": [{ "target": "nsis", "arch": ["x64"] }] },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "deleteAppDataOnUninstall": false
+    },
+    "mac": {
+      "category": "public.app-category.education",
+      "target": [{ "target": "dmg", "arch": ["arm64", "x64"] }],
+      "identity": "-",
+      "hardenedRuntime": false
+    }
+  }
+}

@@ -312,6 +312,16 @@
           <select id="chats" aria-label="對話"><option value="">新對話</option></select>
           <button id="new-chat" type="button">新增</button>
         </div>
+        <div id="model-setup" class="week-preview-banner" role="status" hidden>
+          <h3 id="model-setup-title"></h3>
+          <p id="model-setup-text" class="week-preview-desc"></p>
+          <code id="model-setup-command" class="model-setup-command"></code>
+          <div class="week-preview-actions">
+            <button type="button" id="model-setup-copy" class="primary">複製指令</button>
+            <button type="button" id="model-setup-recheck">重新偵測</button>
+            <button type="button" id="model-setup-settings">模型設定</button>
+          </div>
+        </div>
         <div id="week-preview-banner" class="week-preview-banner" hidden>
           <div class="week-preview-head">
             <div class="week-preview-meta">
