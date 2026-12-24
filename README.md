@@ -164,7 +164,9 @@ The `npm run start` / `bun run start` scripts do not explicitly load `.env`; do 
 
 ### Desktop App (Windows & macOS)
 
-BIIBO can also be packaged as a normal desktop app, so other people do not need Node.js or a terminal to run it. Ollama and MinerU are not included: install [Ollama](https://ollama.com) separately, or enter a cloud API key in Settings. If the selected Ollama model is missing, BIIBO shows the command that downloads it.
+BIIBO is also available as a normal desktop app that needs no Node.js or terminal. Download it from the [latest release](https://github.com/YuriyLin/Local-Personal-AI-Tutor/releases/latest). Ollama and MinerU are not included: install [Ollama](https://ollama.com) separately, or enter a cloud API key in Settings. If the selected Ollama model is missing, BIIBO shows the command that downloads it.
+
+To build the installers yourself:
 
 ```bash
 bun install --frozen-lockfile   # in the project root
@@ -174,7 +176,7 @@ npm run win                     # on Windows: desktop/dist/installers/BIIBO-<ver
 npm run mac                     # on a Mac: one .dmg for Apple silicon (arm64) and one for Intel (x64)
 ```
 
-Without a Mac, run the **Desktop installers** workflow on GitHub Actions and download the `.dmg` files from the finished run.
+To publish a new release, set the version in `desktop/package.json`, commit, and push the tag `v<version>`. GitHub Actions then builds both platforms and publishes the installers.
 
 - **First launch:** the installers are not signed with a paid certificate. On Windows choose **More info → Run anyway**. On macOS try to open the app once, then choose **System Settings → Privacy & Security → Open Anyway**.
 - **Your data:** the app starts with an empty library of its own, separate from the `data/` folder of this project. It is in `%APPDATA%\BIIBO\library` on Windows and `~/Library/Application Support/BIIBO/library` on macOS (**File → Show my data folder**). Uninstalling the app keeps it.

@@ -1,18 +1,18 @@
-# Builds the desktop installers. The macOS one can only be made on a Mac, which GitHub provides here.
-# It runs for pull requests that touch the desktop app, or from the Actions tab ("Run workflow").
-# Download the installers from the finished run.
+# Builds the desktop installers and publishes them as a GitHub release.
+# The macOS ones can only be made on a Mac, which GitHub provides here.
+# To release: set the version in desktop/package.json, commit, then push the tag "v<version>".
 name: Desktop installers
 
 on:
-  workflow_dispatch:
-  pull_request:
-    paths: ['desktop/**', '.github/workflows/desktop.yml']
+  push:
+    tags: ['v*']
 
 permissions:
   contents: read
 
 jobs:
   build:
+    name: Build for ${{ matrix.target }}
     strategy:
       fail-fast: false
       matrix:
@@ -26,12 +26,20 @@ jobs:
       - uses: actions/setup-node@v7
         with: { node-version: 24 }
       - uses: oven-sh/setup-bun@v2
+      - name: Check that the tag matches the version
+        shell: bash
+        run: test "$GITHUB_REF_NAME" = "v$(node -p "require('./desktop/package.json').version")"
       - run: bun install --frozen-lockfile
       - run: npm ci
         working-directory: desktop
       - run: npm run ${{ matrix.target }}
         working-directory: desktop
-      - name: Start the packaged server and open its pages
+      # Apple silicon refuses to open an app whose signature is missing or does not match its files.
+      - name: Check the signatures of the Mac apps
+        if: matrix.target == 'mac'
+        working-directory: desktop/dist/installers
+        run: for app in mac-arm64/BIIBO.app mac/BIIBO.app; do codesign --verify --deep --strict --verbose=2 "$app"; done
+      - name: Start the packaged app
         working-directory: desktop
         run: node check.js "${{ matrix.app }}" "${{ matrix.program }}"
       - uses: actions/upload-artifact@v7
@@ -41,4 +49,17 @@ jobs:
             desktop/dist/installers/*.exe
             desktop/dist/installers/*.dmg
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 7
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { path: installers, merge-multiple: true }
+      - run: gh release create "$GITHUB_REF_NAME" installers/* --verify-tag --title "BIIBO ${GITHUB_REF_NAME#v}" --notes-file desktop/RELEASE.md
+        env:
+          GH_TOKEN: ${{ github.token }}

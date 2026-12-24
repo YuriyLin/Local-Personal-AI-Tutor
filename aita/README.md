@@ -164,7 +164,9 @@ node --env-file=.env --import tsx server.ts
 
 ### 桌面版（Windows 與 macOS）
 
-BIIBO 也能打包成一般的桌面程式，其他人不需要 Node.js 或終端機就能使用。安裝檔不包含 Ollama 和 MinerU：請另外安裝 [Ollama](https://ollama.com)，或在設定填入雲端 API 金鑰。選用的 Ollama 模型還沒下載時，BIIBO 會顯示下載指令。
+BIIBO 也有一般的桌面程式，不需要 Node.js 或終端機就能使用。請到[最新版本](https://github.com/YuriyLin/Local-Personal-AI-Tutor/releases/latest)下載。安裝檔不包含 Ollama 和 MinerU：請另外安裝 [Ollama](https://ollama.com)，或在設定填入雲端 API 金鑰。選用的 Ollama 模型還沒下載時，BIIBO 會顯示下載指令。
+
+自行打包：
 
 ```bash
 bun install --frozen-lockfile   # 在專案根目錄執行
@@ -174,7 +176,7 @@ npm run win                     # Windows 上執行：desktop/dist/installers/BI
 npm run mac                     # Mac 上執行：Apple 晶片（arm64）與 Intel（x64）各一個 .dmg
 ```
 
-沒有 Mac 時，可在 GitHub Actions 執行 **Desktop installers**，完成後從該次執行下載 `.dmg`。
+發佈新版時，先修改 `desktop/package.json` 的版本並提交，再推送標籤 `v<版本>`。GitHub Actions 會打包兩個平台並發佈安裝檔。
 
 - **第一次開啟**：安裝檔沒有付費簽章。Windows 請按 **「其他資訊 → 仍要執行」**；macOS 請先試著開啟一次，再到 **「系統設定 → 隱私權與安全性 → 強制打開」**。
 - **你的資料**：桌面版有自己的教材庫，一開始是空的，和這個專案的 `data/` 分開。Windows 位於 `%APPDATA%\BIIBO\library`，macOS 位於 `~/Library/Application Support/BIIBO/library`（**檔案 → 開啟資料存放位置**）。解除安裝後資料仍會保留。
