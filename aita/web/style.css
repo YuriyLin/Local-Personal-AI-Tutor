@@ -1175,6 +1175,13 @@ select:focus, input:focus, textarea:focus {
   font-weight: 600;
 }
 .biibo-option-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1; }
+.biibo-select-group { display: grid; gap: 2px; }
+.biibo-select-group-label {
+  padding: 0.5rem 0.65rem 0.15rem;
+  color: var(--ink-muted);
+  font-size: 0.75rem;
+  font-weight: 700;
+}
 .biibo-option-check { font-size: 0.82rem; font-weight: 700; color: var(--mint-primary); flex-shrink: 0; }
 .mode-wrap .biibo-select-trigger {
   min-height: 36px;
@@ -2696,8 +2703,12 @@ input[type="checkbox"] { width: 1.05rem; height: 1.05rem; min-height: auto; acce
   margin: 0.2rem 0 0.75rem;
 }
 .syllabus-course-controls {
+  display: grid;
+  gap: 0.35rem;
   margin-block-end: 0.4rem;
 }
+.syllabus-course-controls[hidden],
+.syllabus-course-controls .biibo-select[hidden] { display: none; }
 .syllabus-course-controls .biibo-select-trigger {
   font-size: 0.82rem;
 }
@@ -3315,7 +3326,7 @@ input[type="checkbox"] { width: 1.05rem; height: 1.05rem; min-height: auto; acce
   color: var(--ink-muted);
   line-height: 1.52;
 }
-#syllabus-form { grid-template-columns: minmax(0, 1fr); }
+#import-form, #syllabus-form { grid-template-columns: minmax(0, 1fr); }
 .syllabus-image-preview {
   display: flex;
   align-items: center;
@@ -4006,11 +4017,23 @@ input[type="checkbox"] { width: 1.05rem; height: 1.05rem; min-height: auto; acce
   color: var(--ink-muted);
   margin: 0;
 }
-.semester-anchor-row {
+.semester-anchor-control[hidden] { display: none; }
+.semester-anchor-control .biibo-select { min-width: 16.5rem; }
+.semester-anchor-control .biibo-select-trigger { min-height: 38px; }
+.term-history {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 0.55rem;
+  gap: 0.4rem 1rem;
+  padding: 0.45rem 0.95rem;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-md);
+  background: var(--lavender-soft);
+  color: var(--ink-primary);
+  font-size: 0.84rem;
 }
+.term-history[hidden] { display: none; }
+.term-history p { flex: 1 1 18rem; margin: 0; }
 .semester-anchor-control input[type="date"] {
   min-height: 38px;
   padding: 0.35rem 0.7rem;
@@ -4795,7 +4818,8 @@ input[type="checkbox"] { width: 1.05rem; height: 1.05rem; min-height: auto; acce
 }
 .syllabus-schedule h3 { margin: 0 0 0.4rem; font-size: 0.95rem; font-weight: 700; }
 #syllabus-schedule-title { margin: 0; }
-.syllabus-schedule-grid { display: grid; grid-template-columns: 180px minmax(0, 1fr); gap: 0.9rem; }
+.syllabus-schedule-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.9rem; }
+.syllabus-weekdays-field { grid-column: 1 / -1; }
 .syllabus-schedule .ce-weekdays { flex-wrap: nowrap; gap: 0.25rem; }
 .syllabus-schedule .ce-weekday-btn { flex: 1; min-width: 0; padding: 0.28rem 0.15rem; }
 .syllabus-milestones { list-style: none; margin: 0; padding: 0; }
@@ -5237,6 +5261,7 @@ input[type="checkbox"] { width: 1.05rem; height: 1.05rem; min-height: auto; acce
   font-variant-numeric: tabular-nums;
   line-height: 1.4;
 }
+.ce-hint.is-warning { color: var(--ink-primary); font-weight: 600; }
 .ce-protection-note {
   margin: 0;
   padding: 0.6rem 0.78rem;

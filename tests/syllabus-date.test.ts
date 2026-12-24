@@ -22,7 +22,7 @@ test('syllabus AI dates absent from source are not saved as structured dates', a
   assert.equal(missing.plan.exams[0].date, '');
   assert.match(missing.plan.exams[0].notes, /日期未在原文找到/);
   assert.equal(missing.plan.schedule?.start_date_override, null);
-  assert.equal(store.calendarSettings.semester_start_date, null);
+  assert.deepEqual(store.calendarSettings.terms, {});
 
   proposedDate = '2026-12-14';
   proposedStart = '2026-09-08';

@@ -12,7 +12,7 @@ const { extractMilestonesFromText, mergeMilestones, milestoneKind, resolveCourse
 
 beforeEach(() => {
   for (const map of [store.documents, store.chunks, store.folders, store.documentInfo, store.personalNotes, store.coursePlans, store.calendarEvents]) map.clear();
-  store.calendarSettings = { semester_start_date: null };
+  store.calendarSettings = { terms: {} };
   loadQuizHistory();
 });
 

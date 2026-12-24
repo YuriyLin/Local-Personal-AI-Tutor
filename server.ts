@@ -9,7 +9,7 @@ import { migrateLegacyStore } from './src/migrate.js';
 import { breakInlineSteps, renderMarkdown } from './src/markdown.js';
 import { autoTopK, DEFAULT_RUNTIME, knownModelLimits, modelCapabilities, providerGroupFor, readRuntime, recommendedAutoProfile, resolveRuntime } from './src/runtime.js';
 import { animateMascotAssets, getMascotStatus } from './src/mascot.js';
-import { folderSubtree, inferWorkspaceType, isCliProvider, isDocumentOfficial, nextSeq, loadStore, persistStoreNow, Preferences, pruneInactiveDocuments, pruneOldJobs, readCliOptions, schedulePersist, store } from './src/store.js';
+import { folderSubtree, inferWorkspaceType, isCliProvider, isDocumentOfficial, nextSeq, loadStore, persistStoreNow, Preferences, pruneInactiveDocuments, pruneOldJobs, readCliOptions, schedulePersist, store, termStartOf } from './src/store.js';
 import { clearVectors, loadVectorCache, pruneOrphanVectors, saveVectorCacheNow, scheduleVectorCacheSave } from './src/vectorStore.js';
 import { assessLearnerState, decideTier, type LearnerState } from './src/learnerState.js';
 import { askImagePath, imageNoteText, imageReader, MAX_IMAGE_BYTES, parseAskImage, readAskImage, saveAskImage, type ImageNote } from './src/imageNote.js';
@@ -51,8 +51,8 @@ import {
   applySmartScheduleTasks,
   clearSmartScheduleEvents,
   generateSmartSchedulePlan,
-  todayIsoDate,
 } from './src/scheduler.js';
+import { currentTermId, inTerm, summarizeTerms, todayIsoDate } from './src/terms.js';
 import { extractMilestonesFromText, resolveCourseTimeline } from './src/timeline.js';
 import {
   discoverCliModels,
@@ -1081,6 +1081,7 @@ function parseHintTier(raw: unknown): 1 | 2 | 3 {
 app.get('/api/conversations', (_req, res) => {
   const turnCounts = new Map<string, number>();
   const sources = new Map<string, string>();
+  const terms = new Map<string, string | null>();
   for (const t of store.turns) {
     turnCounts.set(t.conversation_id, (turnCounts.get(t.conversation_id) || 0) + 1);
     const scope = t.result?.scope as { document_id?: string } | undefined;
@@ -1088,11 +1089,14 @@ app.get('/api/conversations', (_req, res) => {
     const source = (scope?.document_id ? store.documents.get(scope.document_id)?.name : null)
       || citation?.source_name || citation?.document_name;
     if (typeof source === 'string' && source) sources.set(t.conversation_id, source);
+    const course = typeof t.result?.course_id === 'string' ? store.coursePlans.get(t.result.course_id) : undefined;
+    if (course) terms.set(t.conversation_id, course.term_id);
   }
   const list = [...store.conversations.values()]
     .sort((a, b) => b.seq - a.seq)
     .map(({ id, title, created }) => ({
       id, title, created, source_name: sources.get(id) ?? null, turn_count: turnCounts.get(id) || 0,
+      term_id: terms.get(id) ?? null,
     }));
   res.json(list);
 });
@@ -1808,7 +1812,7 @@ function enrichCoursePlan(plan: CoursePlanRecord | undefined, fallbackIndex = 0)
   const totalMaterialsCount = plan.root_folder_id
     ? collectSubtreeMaterials(plan.root_folder_id, docsByFolder).length
     : 0;
-  const timeline = resolveCourseTimeline(plan, store.calendarSettings.semester_start_date);
+  const timeline = resolveCourseTimeline(plan, termStartOf(plan));
   return {
     ...plan,
     workspace_type: workspaceType,
@@ -1877,17 +1881,22 @@ function lockedCourseRoute(busyMessage: string, run: (courseId: string, req: Req
   };
 }
 
+const termSummary = () => summarizeTerms(store.coursePlans.values(), store.calendarSettings.terms);
+
 app.get('/api/syllabus/plan', (req, res) => {
-  const courses = [...store.coursePlans.values()].map((plan) => ({
+  const plans = [...store.coursePlans.values()];
+  const courses = plans.map((plan) => ({
     id: plan.id,
     course_title: plan.course_title,
     root_folder_id: plan.root_folder_id,
     workspace_type: inferWorkspaceType(plan),
+    term_id: plan.term_id,
   }));
   // A browser may retain a selection from a different local copy of the library.
   const plan = (typeof req.query.course_id === 'string' && store.coursePlans.get(req.query.course_id))
-    || store.coursePlans.values().next().value;
-  res.json({ courses, plan: enrichCoursePlan(plan) });
+    || plans.find((item) => inTerm(item, currentTermId()))
+    || plans[0];
+  res.json({ courses, terms: termSummary(), plan: enrichCoursePlan(plan) });
 });
 
 app.patch('/api/syllabus/plan', async (req, res, nextError) => {
@@ -1973,7 +1982,7 @@ app.post(['/api/syllabus/plan', '/api/syllabus/extract'], upload.single('file'),
     const title = typeof req.body?.course_title === 'string' ? req.body.course_title.trim().slice(0, 80) : '';
     if (existingPlan && updatingCourses.has(existingPlan.id)) throw httpError(409, '正在更新這門課程。');
     if (existingPlan) updatingCourses.add(existingPlan.id);
-    const outcome = await generateSyllabusPlan({ sourceName, buffer, text, existingPlan, title, reviewedParser, skipOcr })
+    const outcome = await generateSyllabusPlan({ sourceName, buffer, text, existingPlan, title, reviewedParser, skipOcr, termId: req.body?.term_id, defaultTermId: req.body?.default_term_id })
       .finally(() => { if (existingPlan) updatingCourses.delete(existingPlan.id); });
     res.json({
       ...outcome,
@@ -2035,7 +2044,7 @@ app.get('/api/courses', (_req, res) => {
   const courses = [...store.coursePlans.values()].map((plan, idx) => enrichCoursePlan(plan, idx));
   res.json({
     courses,
-    calendar_settings: store.calendarSettings,
+    terms: termSummary(),
     events: [...store.calendarEvents.values()],
     palette: COURSE_PALETTE,
   });
@@ -2085,8 +2094,8 @@ app.get('/api/courses/:id/delete-preview', (req, res, next) => {
 
 app.patch('/api/calendar/settings', (req, res, next) => {
   try {
-    const settings = updateCalendarSettings((req.body || {}) as Record<string, unknown>);
-    res.json({ calendar_settings: settings });
+    updateCalendarSettings((req.body || {}) as Record<string, unknown>);
+    res.json({ terms: termSummary() });
   } catch (err) {
     next(err);
   }
@@ -2183,6 +2192,7 @@ app.delete('/api/schedule/smart', (req, res, next) => {
     const result = clearSmartScheduleEvents({
       course_id: req.query?.course_id ?? req.body?.course_id,
       batch_id: req.query?.batch_id ?? req.body?.batch_id,
+      term_id: req.query?.term_id ?? req.body?.term_id,
     });
     res.json(result);
   } catch (err) {

@@ -550,7 +550,12 @@ AI 模型引擎|AI model engine
 已設定金鑰|Key configured
 未就緒|Not ready
 課程管理|Courses
-全學期開學基準日|Semester start date
+學期|Term
+學期開學日|First day of term
+切換學期|Switch term
+回到目前學期|Back to the current term
+這個學期還沒有課程或專案|No courses or projects in this term yet
+匯入課綱或建立專案後會收在這個學期。其他學期的內容可從上方的學期選單查看。|Import a syllabus or create a project to add it to this term. Use the term menu above to see other terms.
 ＋ 匯入課綱|+ Import syllabus
 ＋ 手動新增課程|+ New course
 課程總覽|Course overview

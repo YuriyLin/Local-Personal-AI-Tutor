@@ -30,7 +30,6 @@
   // State
   // ============================================================
   let coursesData = [];
-  let calendarSettings = { semester_start_date: null, week_starts_on: 1 };
   let customEvents = [];
   let palette = DEFAULT_PALETTE;
   let paletteMap = new Map(palette.map(entry => [entry.id, entry]));
@@ -62,6 +61,9 @@
     if (course.workspace_type === "course") return false;
     return !Array.isArray(course.weeks) || course.weeks.length === 0;
   }
+
+  /** The courses and projects of the selected term, with the projects that belong to every term. */
+  const coursesInTerm = () => coursesData.filter(course => inTerm(course, selectedTerm()));
 
   // Custom event modal state
   let editingEventId = null;
@@ -326,7 +328,7 @@
 
     const courseById = new Map(coursesData.map(c => [c.id, c]));
 
-    for (const course of coursesData) {
+    for (const course of coursesInTerm()) {
       if (hiddenCourseIds.has(course.id)) continue;
       for (const item of courseCalendarItems(course)) pushItem(item.date, item);
     }
@@ -334,6 +336,7 @@
     for (const evt of customEvents) {
       if (evt.course_id && hiddenCourseIds.has(evt.course_id)) continue;
       const linkedCourse = evt.course_id ? courseById.get(evt.course_id) || null : null;
+      if (linkedCourse && !inTerm(linkedCourse, selectedTerm())) continue;
       const colors = customCategoryColors(evt.category, linkedCourse);
       pushItem(evt.date, {
         id: `custom-${evt.id}`,
@@ -425,6 +428,39 @@
   // ============================================================
   // Rendering: Course Overview Cards
   // ============================================================
+  let shownTerm = "";
+  function renderTermControls() {
+    const term = selectedTerm();
+    shownTerm = term;
+    const past = term !== "all" && term < schoolTerms.current;
+    fillTermSelect($("term-select"), schoolTerms.list, term, { all: true });
+    $("semester-start-field").hidden = term === "all";
+    const start = $("semester-start-input");
+    if (document.activeElement !== start) start.value = schoolTerms.starts[term] || "";
+    $("term-history").hidden = !past;
+    if (past) {
+      $("term-history-text").textContent = english()
+        ? `You are viewing a past term: ${termLabel(term)}. Everything can still be opened and edited.`
+        : `正在檢視歷史學期：${termLabel(term)}。內容仍可開啟與編輯。`;
+    }
+    // Schedules only cover today onwards, so a past term has nothing to schedule.
+    $("cal-toolbar-smart-btn").hidden = past;
+  }
+
+  /** The day to open for a term: today for the current one, else its first day of class. */
+  function dayInTerm(term) {
+    if (term === "all" || term === schoolTerms.current) return toLocalIso(new Date());
+    const [year, semester] = term.split("-").map(Number);
+    return schoolTerms.starts[term] || (semester === 1 ? `${year}-09-01` : `${year + 1}-02-01`);
+  }
+
+  function showTerm(term, date = dayInTerm(term)) {
+    selectTerm(term);
+    renderTermControls();
+    renderCoursesGrid();
+    goToDate(date);
+  }
+
   function renderCoursesGrid() {
     const grid = $("courses-grid");
     const empty = $("courses-empty");
@@ -434,8 +470,9 @@
     const headerActions = $("courses-header-actions");
     if (!grid || !empty) return;
 
-    const totalAll = coursesData.length;
-    const projectCount = coursesData.filter(isProjectWorkspace).length;
+    const termCourses = coursesInTerm();
+    const totalAll = termCourses.length;
+    const projectCount = termCourses.filter(isProjectWorkspace).length;
     const courseCount = totalAll - projectCount;
 
     for (const btn of document.querySelectorAll(".courses-filter-btn")) {
@@ -456,6 +493,11 @@
     }
 
     if (!totalAll) {
+      const elsewhere = coursesData.length > 0;
+      $("courses-empty-title").textContent = tr(elsewhere ? "這個學期還沒有課程或專案" : "還沒有建立任何課程或專案");
+      $("courses-empty-text").textContent = tr(elsewhere
+        ? "匯入課綱或建立專案後會收在這個學期。其他學期的內容可從上方的學期選單查看。"
+        : "匯入課綱 PDF／截圖讓 BIIBO 自動規劃週次課程，或直接建立競賽／專題專案空間。");
       grid.hidden = true;
       if (carousel) carousel.hidden = true;
       if (controls) controls.hidden = true;
@@ -470,7 +512,7 @@
     if (controls) controls.hidden = false;
     if (headerActions) headerActions.hidden = false;
 
-    const filteredCourses = coursesData.filter(c => {
+    const filteredCourses = termCourses.filter(c => {
       if (activeCourseFilter === "project") return isProjectWorkspace(c);
       if (activeCourseFilter === "course") return !isProjectWorkspace(c);
       return true;
@@ -587,10 +629,12 @@
       const scheduleMeta = element("p", undefined, "course-card-schedule");
       if (isProject) {
         const projParts = [tr("專案 / 競賽")];
+        if (!course.term_id || selectedTerm() === "all") projParts.push(termLabel(course.term_id));
         if (course.schedule?.location) projParts.push(course.schedule.location);
         scheduleMeta.textContent = projParts.join(" · ");
       } else {
         const schedParts = [formatWeekdayList(course.schedule?.weekdays)];
+        if (selectedTerm() === "all") schedParts.unshift(termLabel(course.term_id));
         if (course.schedule?.location) schedParts.push(course.schedule.location);
         if (course.schedule?.start_date_override) {
           schedParts.push(english()
@@ -737,13 +781,14 @@
 
     const courseContainer = $("cal-course-filters");
     if (courseContainer) {
-      if (!coursesData.length) {
+      const termCourses = coursesInTerm();
+      if (!termCourses.length) {
         courseContainer.hidden = true;
         courseContainer.replaceChildren();
       } else {
         courseContainer.hidden = false;
         const frag = document.createDocumentFragment();
-        for (const course of coursesData) {
+        for (const course of termCourses) {
           const p = getPalette(course.schedule?.color);
           const visible = !hiddenCourseIds.has(course.id);
           const chip = element("button", undefined, `cal-course-toggle${visible ? " is-active" : ""}`);
@@ -804,7 +849,22 @@
     const rows = [];
     const dismissed = readLocal("biibo-calendar-notices", []);
 
-    const missing = coursesData.filter(needsStartDate);
+    const term = selectedTerm();
+    const monthTerm = termOfYearMonth(viewYear, viewMonth + 1);
+    if (term !== "all" && monthTerm !== term && schoolTerms.list.some(item => item.id === monthTerm && item.count)) {
+      rows.push(noticeRow(
+        english()
+          ? `This month is in ${termLabel(monthTerm)}. Its courses are not shown.`
+          : `這個月屬於 ${termLabel(monthTerm)}，該學期的課程目前沒有顯示。`,
+        [button(english() ? "Switch to that term" : "切換到該學期", () => {
+          showTerm(monthTerm, selectedDate);
+          $("cal-prev-month")?.focus();
+        }, "cal-notice-btn")]
+      ));
+    }
+
+    const termCourses = coursesInTerm();
+    const missing = termCourses.filter(needsStartDate);
     if (missing.length) {
       const weeks = missing.reduce((sum, c) => sum + c.weeks.length, 0);
       const names = missing.map(c => c.course_title).join(english() ? ", " : "、");
@@ -813,7 +873,8 @@
         english()
           ? `${weeks} weeks are not on the calendar because ${missing.length} course${missing.length > 1 ? "s have" : " has"} no start date${allSuggested ? "" : `: ${names}`}`
           : `有 ${weeks} 週還沒排上月曆，因為 ${missing.length} 門課沒有開學日${allSuggested ? "" : `：${names}`}`,
-        [button(english() ? "Set for all courses" : "設定全學期開學日", () => {
+        [button(english() ? "Set first day of term" : "設定學期開學日", () => {
+          if (selectedTerm() === "all") showTerm(missing[0].term_id);
           const input = $("semester-start-input");
           input?.scrollIntoView({ block: "center" });
           input?.focus();
@@ -822,7 +883,7 @@
       ));
     }
 
-    for (const course of coursesData) {
+    for (const course of termCourses) {
       const hint = course.schedule_info?.suggested_start;
       if (!hint || isProjectWorkspace(course) || !course.weeks?.length) continue;
       const unset = !course.schedule_info.anchor;
@@ -850,7 +911,7 @@
       rows.push(noticeRow(text, [apply, dismiss]));
     }
 
-    for (const course of coursesData) {
+    for (const course of termCourses) {
       const undated = undatedMilestones(course);
       if (!undated.length) continue;
       const names = undated.slice(0, 3).map(ex => ex.title).join(english() ? ", " : "、");
@@ -1264,6 +1325,8 @@
   function setEditorWorkspaceType(type) {
     editorWorkspaceType = type === "project" ? "project" : "course";
     const isProj = editorWorkspaceType === "project";
+    fillTermChoices($("ce-term"), $("ce-term").value || (isProj ? "" : termForNew()), isProj);
+    syncEditorStartDateControls();
     if (!isProj && !editorWeekdays.length) {
       editorWeekdays = [1];
       renderEditorWeekdays();
@@ -1435,24 +1498,35 @@
     wrap.replaceChildren(frag);
   }
 
+  const editorTermStart = () => schoolTerms.starts[$("ce-term")?.value] || "";
+
   function syncEditorStartDateControls() {
     const toggle = $("ce-use-custom-start");
     const input = $("ce-start-date");
     const hint = $("ce-start-hint");
     if (!toggle || !input || !hint) return;
     input.classList.toggle("is-muted-start", !toggle.checked);
-    if (toggle.checked) {
+    const term = $("ce-term").value;
+    const start = editorTermStart();
+    if (!toggle.checked) input.value = start;
+    const outside = toggle.checked && term && isValidIso(input.value) && !startDateFitsTerm(term, input.value);
+    hint.classList.toggle("is-warning", outside);
+    if (outside) {
       hint.textContent = english()
-        ? "Overrides the global semester start date for this course only."
-        : "將僅套用於此課程，覆寫上方全學期開學基準日。";
+        ? `This date is not in ${termLabel(term)}. Check the date or the term.`
+        : `這個日期不在 ${termLabel(term)}內，請確認日期或學期。`;
+    } else if (toggle.checked) {
+      hint.textContent = english()
+        ? "Used for this course only, instead of the first day of the term."
+        : "只用在這門課，不採用學期開學日。";
     } else {
-      hint.textContent = calendarSettings.semester_start_date
+      hint.textContent = start
         ? (english()
-          ? `Following global anchor (${calendarSettings.semester_start_date}) — click date to customize.`
-          : `沿用全學期開學基準日（${calendarSettings.semester_start_date}），點擊日期欄即可自訂。`)
+          ? `Uses the first day of the term (${start}). Click the date to customize.`
+          : `沿用學期開學日（${start}），點擊日期欄即可自訂。`)
         : (english()
-          ? "No global semester start date set — click date to customize."
-          : "尚未設定全學期開學基準日，點擊日期欄即可自訂。");
+          ? "This term has no first day yet. Click the date to customize."
+          : "這個學期尚未設定開學日，點擊日期欄即可自訂。");
     }
   }
 
@@ -1636,7 +1710,7 @@
       const dateHint = element("p", undefined, "ce-exam-hint");
       const syncDateHint = () => {
         const week = editorWeeks.find(w => Number(w.week_number) === Number(ex.week));
-        const anchor = ($("ce-use-custom-start").checked && $("ce-start-date").value) || calendarSettings.semester_start_date;
+        const anchor = ($("ce-use-custom-start").checked && $("ce-start-date").value) || editorTermStart();
         const projected = !dateInput.value && week && isValidIso(anchor)
           ? projectWeekDates(anchor, Number(ex.week), editorWeekdays)[0] : null;
         dateHint.classList.toggle("is-missing", !dateInput.value && !projected);
@@ -1748,7 +1822,8 @@
         : (resolvedType === "project" ? [] : [1]);
       const hasCustomStart = Boolean(course.schedule?.start_date_override);
       $("ce-use-custom-start").checked = hasCustomStart;
-      $("ce-start-date").value = course.schedule?.start_date_override || calendarSettings.semester_start_date || "";
+      fillTermChoices($("ce-term"), course.term_id, resolvedType === "project");
+      $("ce-start-date").value = course.schedule?.start_date_override || editorTermStart();
       $("ce-location").value = course.schedule?.location || "";
 
       editorWeeks = (course.weeks || []).map(w => ({
@@ -1792,12 +1867,14 @@
 
       $("ce-title").value = "";
       $("ce-summary").value = "";
-      const used = new Set(coursesData.map(c => c.schedule?.color));
-      const nextColor = palette.find(entry => !used.has(entry.id)) || palette[coursesData.length % palette.length];
+      const termCourses = coursesInTerm();
+      const used = new Set(termCourses.map(c => c.schedule?.color));
+      const nextColor = palette.find(entry => !used.has(entry.id)) || palette[termCourses.length % palette.length];
       editorColor = nextColor?.id || "mint";
       editorWeekdays = resolvedType === "project" ? [] : [1];
       $("ce-use-custom-start").checked = false;
-      $("ce-start-date").value = calendarSettings.semester_start_date || "";
+      fillTermChoices($("ce-term"), termForNew(), resolvedType === "project");
+      $("ce-start-date").value = editorTermStart();
       $("ce-location").value = "";
 
       editorWeeks = [blankLectureWeek(1, english() ? "Course Introduction" : "課程導論")];
@@ -1841,7 +1918,7 @@
     if (!sel) return;
     const personalOpt = new Option(english() ? "No linked course" : "不指定課程（個人行程）", "");
     personalOpt.dataset.dot = "#94a39d";
-    const courseOpts = coursesData.map(c => {
+    const courseOpts = coursesData.filter(c => c.id === selectedCourseId || inTerm(c, selectedTerm())).map(c => {
       const opt = new Option(c.course_title, c.id);
       opt.dataset.dot = getPalette(c.schedule?.color).accent;
       return opt;
@@ -1888,20 +1965,19 @@
   async function loadCoursesData() {
     const data = await get("/api/courses");
     coursesData = Array.isArray(data.courses) ? data.courses : [];
-    calendarSettings = data.calendar_settings || { semester_start_date: null, week_starts_on: 1 };
+    const before = shownTerm;
+    setSchoolTerms(data.terms);
     customEvents = Array.isArray(data.events) ? data.events : [];
     if (Array.isArray(data.palette) && data.palette.length) {
       palette = data.palette;
       paletteMap = new Map(palette.map(entry => [entry.id, entry]));
     }
 
-    const startInput = $("semester-start-input");
-    if (startInput && document.activeElement !== startInput) {
-      startInput.value = calendarSettings.semester_start_date || "";
-    }
-
+    renderTermControls();
     renderCoursesGrid();
-    renderCalendar();
+    // Besides the first load, the term changes here when an import goes to another one or a past term loses its last course.
+    if (before !== shownTerm) goToDate(dayInTerm(shownTerm));
+    else renderCalendar();
   }
 
   async function afterCourseDeleted(course, result, isProject) {
@@ -1928,6 +2004,7 @@
     await loadCoursesData();
     const course = coursesData.find(c => c.id === courseId);
     if (course) {
+      if (!inTerm(course, selectedTerm())) showTerm(course.term_id);
       if (hiddenCourseIds.delete(courseId)) saveLocal("biibo-calendar-hidden", [...hiddenCourseIds]);
       activeTypeFilter = "all";
       const today = toLocalIso(new Date());
@@ -1940,19 +2017,31 @@
   // ============================================================
   // Event Listeners (only active when on /courses or dialogs used)
   // ============================================================
-  $("semester-start-input")?.addEventListener("change", async event => {
-    const value = event.currentTarget.value.trim() || null;
+  $("term-select")?.addEventListener("change", event => showTerm(event.currentTarget.value));
+  $("term-history-back")?.addEventListener("click", () => {
+    showTerm(schoolTerms.current);
+    $("term-select").focus();
+  });
+
+  // Typing into a date field passes through other complete dates (month "1" on the way to "10"),
+  // so the start date is saved after a pause or when the field is left.
+  let startSave = null;
+  async function saveTermStart() {
+    if (!startSave) return;
+    const { term, date, timer } = startSave;
+    startSave = null;
+    window.clearTimeout(timer);
     const status = $("semester-start-status");
     if (status) status.textContent = english() ? "Saving…" : "儲存中…";
     try {
       const res = await parseJson(
         await api("/api/calendar/settings", {
           method: "PATCH",
-          ...json({ semester_start_date: value })
+          ...json({ term_id: term, start_date: date })
         }),
         "/api/calendar/settings"
       );
-      calendarSettings = res.calendar_settings || calendarSettings;
+      setSchoolTerms(res.terms);
       if (status) {
         status.textContent = english() ? "Saved" : "已儲存";
         window.setTimeout(() => {
@@ -1964,6 +2053,20 @@
       if (status) status.textContent = "";
       report(error);
     }
+  }
+  $("semester-start-input")?.addEventListener("change", event => {
+    window.clearTimeout(startSave?.timer);
+    startSave = {
+      term: selectedTerm(),
+      date: event.currentTarget.value || null,
+      timer: window.setTimeout(saveTermStart, 800)
+    };
+  });
+  $("semester-start-input")?.addEventListener("blur", async event => {
+    const input = event.currentTarget;
+    await saveTermStart();
+    // A rejected date gives way to the saved one once the field is no longer being typed in.
+    if (document.activeElement !== input) input.value = schoolTerms.starts[selectedTerm()] || "";
   });
 
   $("courses-import-syllabus")?.addEventListener("click", () => window.openNewSyllabusImport?.());
@@ -2108,9 +2211,12 @@
     const sel = $("ss-scope");
     if (!sel) return;
     const prev = sel.value;
-    const allOpt = new Option(english() ? "All active courses & projects" : "全部課程與專案", "all");
+    const term = selectedTerm();
+    const allOpt = new Option(term === "all"
+      ? (english() ? "All courses & projects" : "全部課程與專案")
+      : (english() ? `All in ${termLabel(term)}` : `${termLabel(term)}的全部課程與專案`), "all");
     allOpt.dataset.dot = "#2d8f74";
-    const opts = coursesData.map(c => {
+    const opts = coursesInTerm().map(c => {
       const prefix = isProjectWorkspace(c) ? (english() ? "[Project] " : "[專案] ") : "";
       const opt = new Option(`${prefix}${c.course_title}`, c.id);
       opt.dataset.dot = getPalette(c.schedule?.color).accent;
@@ -2244,7 +2350,9 @@
     const scope = $("ss-scope")?.value;
     const count = customEvents.filter(
       e => e.source === "smart_schedule" && !e.completed && e.updated_at === e.created_at
-        && (!scope || scope === "all" || e.course_id === scope)
+        && (!scope || scope === "all"
+          ? inTerm(coursesData.find(c => c.id === e.course_id), selectedTerm())
+          : e.course_id === scope)
     ).length;
     btn.hidden = count === 0;
     btn.disabled = count === 0;
@@ -2292,6 +2400,7 @@
     try {
       const res = await post("/api/schedule/plan", {
         scope: $("ss-scope").value || "all",
+        term_id: selectedTerm(),
         start_date: startDate,
         horizon_days: Number($("ss-horizon").value || 14),
         daily_limit: Number($("ss-daily-limit").value || 2),
@@ -2388,7 +2497,9 @@
     btn.disabled = true;
     try {
       const scope = $("ss-scope")?.value;
-      const qs = scope && scope !== "all" ? `?course_id=${encodeURIComponent(scope)}` : "";
+      const qs = scope && scope !== "all"
+        ? `?course_id=${encodeURIComponent(scope)}`
+        : `?term_id=${encodeURIComponent(selectedTerm())}`;
       const res = await parseJson(await api(`/api/schedule/smart${qs}`, { method: "DELETE" }), "/api/schedule/smart");
       await loadCoursesData();
       syncSmartClearButton();
@@ -2441,6 +2552,11 @@
   $("ce-start-date")?.addEventListener("pointerdown", activateCustomStart);
   $("ce-start-date")?.addEventListener("focus", activateCustomStart);
   $("ce-start-date")?.addEventListener("input", activateCustomStart);
+  $("ce-start-date")?.addEventListener("change", syncEditorStartDateControls);
+  $("ce-term")?.addEventListener("change", () => {
+    syncEditorStartDateControls();
+    renderEditorExamsList();
+  });
 
   $("ce-add-week")?.addEventListener("click", () => {
     const maxNum = editorWeeks.reduce((m, w) => Math.max(m, Number(w.week_number) || 0), 0);
@@ -2511,6 +2627,7 @@
     const payload = {
       workspace_type: editorWorkspaceType,
       course_title: title,
+      term_id: $("ce-term").value || null,
       summary: $("ce-summary").value.trim(),
       schedule: {
         color: editorColor,
@@ -2588,6 +2705,12 @@
         await loadCoursesData();
         if (typeof window.refreshSyllabusPlan === "function") await window.refreshSyllabusPlan();
         window.notifyOverviewKept?.(result.overview_update_mode);
+        if (original && result.plan.term_id !== original.term_id) {
+          const label = termLabel(result.plan.term_id);
+          window.showBiiboToast?.(result.plan.term_id
+            ? (english() ? `Moved to ${label}` : `已移到 ${label}`)
+            : (english() ? "Shown in every term" : "已設為不分學期"), title);
+        }
         if (result.evacuated_files > 0) {
           const msg = english()
             ? `Saved course. ${result.evacuated_files} file(s) from deleted week(s) were moved safely to the course root folder.`
@@ -2599,9 +2722,10 @@
           }
         }
       } else {
-        await post("/api/courses", payload);
+        const { plan } = await post("/api/courses", payload);
         $("course-editor-dialog").close();
         await loadCoursesData();
+        if (!inTerm(plan, selectedTerm())) showTerm(plan.term_id);
         if (typeof window.refreshSyllabusPlan === "function") await window.refreshSyllabusPlan();
       }
     } catch (error) {
@@ -2774,6 +2898,7 @@
     }).catch(report);
 
     document.addEventListener("aita-language", () => {
+      renderTermControls();
       renderCoursesGrid();
       renderCalendar();
       if ($("course-editor-dialog")?.open) {

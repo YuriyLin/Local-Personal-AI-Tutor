@@ -24,7 +24,9 @@ import { tfidfTextScores } from './tutor.js';
 import { outlineSyllabus, syllabusEventType, syllabusMilestones } from './syllabus.js';
 import {
   detectScheduleFromSyllabusText,
+  firstSyllabusDate,
   ensureCourseSchedule,
+  fillTermStart,
   isValidIsoDate,
   normalizeWeekdays,
   parseExplicitDate,
@@ -32,6 +34,7 @@ import {
   syncOverviewNote,
   weekdaysInSource,
 } from './courses.js';
+import { currentTermId, isTermId, startDateFitsTerm, syllabusTerm, termOfDate, termOfMonth } from './terms.js';
 import { alignMilestonesWithTable, mergeMilestones } from './timeline.js';
 
 const DEFAULT_CONTEXT_BUDGET = 4500;
@@ -843,6 +846,10 @@ export async function generateSyllabusPlan(params: {
   title?: string;
   reviewedParser?: 'mineru' | 'pdfjs' | 'text';
   skipOcr?: boolean;
+  /** The term the user picked for this import. It wins over anything the syllabus says. */
+  termId?: unknown;
+  /** The term on screen, used when the syllabus gives no clue. */
+  defaultTermId?: unknown;
 }) {
   const en = isEn();
   // Stage 1: Parse syllabus via MinerU (PDF/Image OCR) or local text/PDF fallback.
@@ -1257,9 +1264,19 @@ export async function generateSyllabusPlan(params: {
         manual_override: false,
       };
 
-  if (!store.calendarSettings.semester_start_date && detectedStartDate) {
-    store.calendarSettings.semester_start_date = detectedStartDate;
-  }
+  // An update keeps the course's term, and a term picked by the user wins. Otherwise the term named in the syllabus
+  // counts unless its start date contradicts it, and then the date of the first week, which may lack a year.
+  const chosenTerm = isTermId(params.termId) ? params.termId : null;
+  const defaultTerm = isTermId(params.defaultTermId) ? params.defaultTermId : currentTermId();
+  const namedTerm = syllabusTerm(sourceText);
+  const firstDate = firstSyllabusDate(sourceText);
+  const syllabusTermId = namedTerm && (!detectedStartDate || startDateFitsTerm(namedTerm, detectedStartDate))
+    ? namedTerm
+    : detectedStartDate ? termOfDate(detectedStartDate)
+      : firstDate ? (firstDate.has_year ? termOfDate(firstDate.date) : termOfMonth(firstDate.date, defaultTerm)) : null;
+  const guessedYear = Boolean(syllabusTermId && !namedTerm && !detectedStartDate && !firstDate?.has_year);
+  const termId = previous?.term_id || chosenTerm || syllabusTermId || defaultTerm;
+  fillTermStart(termId, detectedStartDate);
 
   const plan: CoursePlanRecord = {
     id: previous?.id || uuidHex(),
@@ -1270,6 +1287,7 @@ export async function generateSyllabusPlan(params: {
     parser_engine: params.reviewedParser ?? parserEngine,
     // A syllabus always makes a weekly course, even when its title contains "project" or "專題".
     workspace_type: 'course',
+    term_id: termId,
     overview_note_id: overview.noteId,
     overview_document_id: overview.docId,
     weeks,
@@ -1302,7 +1320,13 @@ export async function generateSyllabusPlan(params: {
     overview_document_id: overview.docId,
     overview_update_mode: overview.updateMode,
     // What the import could read by itself, so the review step can say which values still need the user.
-    detected_schedule: { weekdays: detectedWeekdays, start_date: detectedStartDate },
+    detected_schedule: {
+      weekdays: detectedWeekdays,
+      start_date: detectedStartDate,
+      term_id: syllabusTermId,
+      term_year_guessed: guessedYear,
+      term_chosen: !previous?.term_id && chosenTerm !== null,
+    },
     kept_milestones: milestoneMerge?.kept ?? [],
     milestone_date_changes: milestoneMerge?.date_changes ?? [],
   };

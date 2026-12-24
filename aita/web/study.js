@@ -14,6 +14,8 @@
   let pendingImportAction = startupParams.get("import") === "1";
   let pendingNewProject = startupParams.get("newProject") === "1";
   let selectedCourse = startupCourseParam || readLocal("biibo-active-course", "");
+  // A course opened on purpose (a link, an import) switches the term; otherwise the term decides which courses show.
+  let followCourseTerm = Boolean(startupCourseParam);
   window.getActiveCoursePlan = () => coursePlan;
   let courseRequest = 0;
   let syllabusTarget = null;
@@ -671,6 +673,30 @@
     list.scrollTop = previousScroll;
   }
 
+  $("workspace-term").addEventListener("change", async event => {
+    const picker = event.currentTarget;
+    const previousTerm = state.term;
+    selectTerm(picker.value);
+    archiveStatus = "";
+    hideWeekPreviewBanner();
+    picker.disabled = true;
+    try {
+      await refreshCoursePlan();
+      // A conversation about another term's course should not go on in this one.
+      const open = state.chats.find(chat => chat.id === state.conversation);
+      if (open && !inTerm(open, state.term)) await changeChat("");
+      renderChatOptions();
+    } catch (error) {
+      selectTerm(previousTerm);
+      picker.value = previousTerm;
+      report(error);
+    } finally {
+      picker.disabled = false;
+      syncAllCustomSelects();
+      picker.focus({ preventScroll: true });
+    }
+  });
+
   $("active-course").addEventListener("change", async event => {
     const picker = event.currentTarget;
     const previousId = selectedCourse;
@@ -905,6 +931,33 @@
     openImportDialog("course", folderId);
   }
 
+  /** The term of the workspace. A selected term without content (a new semester, for example) keeps the last one in use. */
+  function workspaceTermFor(active) {
+    const picked = selectedTerm();
+    const used = schoolTerms.list.filter(term => term.count);
+    if (picked !== "all" && used.some(term => term.id === picked)) return picked;
+    if (active?.term_id) return active.term_id;
+    return (used.find(term => term.id <= schoolTerms.current) || used[0])?.id || schoolTerms.current;
+  }
+
+  /** The course last used in a term, or its first one. */
+  function courseForTerm(term) {
+    const inScope = courses.filter(course => inTerm(course, term));
+    const last = readLocal("biibo-term-courses", {})[term];
+    return inScope.find(course => course.id === last) || inScope.find(course => course.term_id === term) || inScope[0];
+  }
+
+  function renderWorkspacePickers() {
+    const used = schoolTerms.list.filter(term => term.count);
+    const termPicker = $("workspace-term");
+    fillTermSelect(termPicker, used, state.term);
+    termPicker.closest(".biibo-select").hidden = used.length < 2;
+    const picker = $("active-course");
+    picker.replaceChildren(...courses.filter(course => course.id === selectedCourse || inTerm(course, state.term))
+      .map(course => new Option(course.course_title, course.id)));
+    picker.value = selectedCourse;
+  }
+
   async function refreshCoursePlan() {
     const seq = ++courseRequest;
     const requestedCourse = selectedCourse;
@@ -912,15 +965,26 @@
     if (seq !== courseRequest) return;
     if (selectedCourse !== requestedCourse) return refreshCoursePlan();
     coursePlanningReady = Array.isArray(data.courses);
-    courses = data.courses || [];
+    courses = state.courses = data.courses || [];
+    setSchoolTerms(data.terms);
+    const active = courses.find(course => course.id === data.plan?.id);
+    if (followCourseTerm && active && active.id === requestedCourse && selectedTerm() !== "all" && !inTerm(active, selectedTerm())) {
+      selectTerm(active.term_id);
+    }
+    followCourseTerm = false;
+    const term = workspaceTermFor(active);
+    if (active && !inTerm(active, term)) {
+      // The term was changed, here or on the course page: open its course instead.
+      selectedCourse = courseForTerm(term).id;
+      return refreshCoursePlan();
+    }
     coursePlan = data.plan;
     selectedCourse = coursePlan?.id || "";
+    state.term = term;
     try { saveLocal("biibo-active-course", selectedCourse); } catch { /* Keep the current selection in memory. */ }
-    const picker = $("active-course");
-    if (picker) {
-      picker.replaceChildren(...courses.map(course => new Option(course.course_title, course.id)));
-      picker.value = selectedCourse;
-    }
+    try { saveLocal("biibo-term-courses", { ...readLocal("biibo-term-courses", {}), [term]: selectedCourse }); } catch { /* Opens the first course next time. */ }
+    renderWorkspacePickers();
+    renderChatOptions();
     renderSyllabusPanel();
     if (typeof renderMaterials === "function") renderMaterials();
 
@@ -1009,8 +1073,10 @@
   }
 
   function renderSyllabusDialogMode() {
+    // An update keeps the term of its course.
+    $("syllabus-import-term-field").hidden = Boolean(syllabusTarget);
     $("syllabus-dialog-lead").textContent = syllabusTarget
-      ? `${tr("更新課綱")} · ${syllabusTarget.course_title}`
+      ? `${tr("更新課綱")} · ${syllabusTarget.course_title} · ${termLabel(syllabusTarget.term_id)}`
       : tr("上傳課綱或貼上內容，由 BIIBO 建立授課週次分類和課程總覽筆記。");
     $("syllabus-submit").textContent = syllabusTarget
       ? tr("更新課綱")
@@ -1133,6 +1199,7 @@
     scheduleReview = {
       plan,
       start,
+      term: plan.term_id,
       weekdays: [...(schedule.weekdays?.length ? schedule.weekdays : [1])],
       dates: new Map(),
       titles: new Map(),
@@ -1145,7 +1212,7 @@
         ? (english() ? "Read from the syllabus." : "從課綱讀到的日期。")
         : (english() ? "Set earlier for this course." : "沿用這門課先前的設定。"))
       : info.anchor
-        ? (english() ? "Uses the semester start date for all courses." : "沿用全學期開學基準日。")
+        ? (english() ? "Uses the first day of the term." : "沿用學期開學日。")
         : basis
           ? (english()
             ? `Worked out from “${basis.title}” on ${basis.date} in Week ${basis.week}.`
@@ -1160,6 +1227,21 @@
         : (english() ? "Not found in the syllabus. Please check." : "課綱沒有寫，請確認。");
     $("syllabus-start-date").value = start;
     $("syllabus-schedule-status").textContent = "";
+    fillTermChoices($("syllabus-term"), plan.term_id);
+    const readTerm = dated.term_id === plan.term_id;
+    scheduleReview.termHint = dated.term_chosen
+      ? readTerm || !dated.term_id
+        ? (english() ? "The term you picked for this import." : "匯入時選擇的學期。")
+        : (english() ? `You picked this term, but the syllabus looks like ${termLabel(dated.term_id)}. Please check.`
+          : `這是匯入時選擇的學期，但課綱看起來是 ${termLabel(dated.term_id)}，請確認。`)
+      : readTerm && !dated.term_year_guessed
+        ? (english() ? "Read from the syllabus." : "從課綱讀到的學期。")
+        : isUpdate
+          ? (english() ? "Set earlier for this course." : "沿用這門課先前的設定。")
+          : readTerm
+            ? (english() ? "Worked out from the months in the syllabus. Please check the year." : "依課綱日期的月份判斷，請確認學年度。")
+            : (english() ? "Not found in the syllabus. Please check." : "課綱沒有寫，請確認。");
+    renderReviewTermHint();
 
     const notes = [];
     const numbers = plan.weeks.map(w => w.week_number);
@@ -1185,6 +1267,33 @@
     renderReviewWeekdays();
     renderReviewMilestones();
   }
+
+  /** The start date the course would take from the term chosen in the review. */
+  const reviewTermStart = ({ plan, term }) => (term === plan.term_id ? plan.schedule_info?.anchor : schoolTerms.starts[term]) || "";
+
+  function renderReviewTermHint() {
+    const { term, start, termHint } = scheduleReview;
+    const outside = isoDate(start) && !startDateFitsTerm(term, start);
+    $("syllabus-term-hint").classList.toggle("is-warning", outside);
+    $("syllabus-term-hint").textContent = outside
+      ? (english() ? "The first day of class is not in this term. Check the date or the term." : "開學日不在這個學期內，請確認日期或學期。")
+      : termHint;
+  }
+
+  $("syllabus-term")?.addEventListener("change", event => {
+    if (!scheduleReview) return;
+    const { plan, start } = scheduleReview;
+    const followed = !plan.schedule?.start_date_override && start === reviewTermStart(scheduleReview);
+    scheduleReview.term = event.currentTarget.value;
+    scheduleReview.termHint = "";
+    // Without a date of its own, the course takes the first day of its new term.
+    if (followed) {
+      scheduleReview.start = reviewTermStart(scheduleReview);
+      $("syllabus-start-date").value = scheduleReview.start;
+      renderReviewMilestones();
+    }
+    renderReviewTermHint();
+  });
 
   function renderReviewWeekdays() {
     const wrap = $("syllabus-weekdays");
@@ -1250,15 +1359,16 @@
   async function saveScheduleReview() {
     const review = scheduleReview;
     if (!review) return true;
-    const { plan, start, weekdays, dates, titles, removed } = review;
+    const { plan, start, term, weekdays, dates, titles, removed } = review;
     const schedule = plan.schedule || {};
-    const startChanged = start !== (schedule.start_date_override || plan.schedule_info?.anchor || "");
+    const termChanged = term !== plan.term_id;
+    const startChanged = start !== (schedule.start_date_override || reviewTermStart(review));
     const daysChanged = JSON.stringify(weekdays) !== JSON.stringify(schedule.weekdays || []);
     const exams = plan.exams.flatMap(({ title, date, week, notes }, index) => removed.has(index) ? [] : [{
       title: (titles.get(index) ?? title).trim() || title, week, notes, date: dates.get(index) ?? date
     }]);
     const examsChanged = JSON.stringify(exams.map(e => [e.title, e.date])) !== JSON.stringify(plan.exams.map(e => [e.title, e.date]));
-    if (!startChanged && !daysChanged && !examsChanged) return true;
+    if (!termChanged && !startChanged && !daysChanged && !examsChanged) return true;
     const status = $("syllabus-schedule-status");
     const primary = $("syllabus-complete-primary");
     primary.disabled = true;
@@ -1268,11 +1378,13 @@
       const payload = {
         schedule: { ...schedule, weekdays, ...(startChanged ? { start_date_override: start || null } : {}) }
       };
+      if (termChanged) payload.term_id = term;
       if (examsChanged) payload.exams = exams;
       const saved = await parseJson(await api(url, { method: "PUT", ...json(payload) }), url);
       review.plan = saved.plan;
       for (const edits of [dates, titles, removed]) edits.clear();
       status.textContent = "";
+      followCourseTerm = termChanged;
       await refreshCoursePlan();
       return true;
     } catch (error) {
@@ -1287,6 +1399,7 @@
     if (!scheduleReview) return;
     scheduleReview.start = event.currentTarget.value;
     renderReviewMilestones();
+    renderReviewTermHint();
   });
 
   let syllabusCompletePrimaryAction = null;
@@ -1497,6 +1610,7 @@
     const target = syllabusTarget;
     const courseId = target?.id;
     const courseTitle = $("syllabus-course-title").value.trim();
+    const chosenTerm = target ? "" : $("syllabus-import-term").value;
 
     if (!coursePlanningReady) {
       status.textContent = tr("課綱匯入需要支援多課程的 BIIBO 服務。請重新載入頁面或重啟服務。");
@@ -1543,6 +1657,8 @@
         if (text) form.append("text", text);
         if (syllabusTextFallbackMode && text) form.append("skip_ocr", "1");
         if (courseId) form.append("course_id", courseId);
+        form.append("default_term_id", termForNew());
+        if (chosenTerm) form.append("term_id", chosenTerm);
         if (courseTitle) form.append("course_title", courseTitle);
         const res = await api("/api/syllabus/plan", { method: "POST", body: form });
         result = await parseJson(res, "/api/syllabus/plan");
@@ -1551,6 +1667,8 @@
           text,
           name,
           course_id: courseId || undefined,
+          term_id: chosenTerm || undefined,
+          default_term_id: termForNew(),
           course_title: courseTitle
         });
       }
@@ -1564,6 +1682,7 @@
 
       coursePlan = result.plan;
       selectedCourse = coursePlan.id || "";
+      followCourseTerm = true;
       courseRequest++;
       archiveStatus = "";
       hideWeekPreviewBanner();
@@ -2978,6 +3097,7 @@
 
   function resetProjectCreateForm() {
     $("project-create-form")?.reset();
+    fillTermChoices($("project-term"), termForNew(), true);
     projectColor = "mint";
     projectStages = COMPETITION_TEMPLATE_STAGES();
     projectMilestones = [];
@@ -3087,6 +3207,7 @@
         const res = createdProject || await post("/api/courses", {
           workspace_type: "project",
           course_title: title,
+          term_id: $("project-term").value || null,
           summary: $("project-summary").value.trim(),
           schedule: { color: projectColor, weekdays: [], start_date_override: null, location: "" },
           weeks: [],
@@ -3123,6 +3244,7 @@
         }
 
         selectedCourse = createdPlan.id;
+        followCourseTerm = true;
         coursePlan = createdPlan;
         courseRequest++;
         await refreshDocuments();
@@ -3192,8 +3314,9 @@
   $("quiz-open-weakness-plan")?.addEventListener("click", () => {
     const select = $("quiz-schedule-course");
     if (!select) return;
-    select.replaceChildren(...courses.map(c => new Option(c.course_title, c.id)));
     const docCourseId = resolveCourseIdForDoc(quizState.docId);
+    select.replaceChildren(...courses.filter(c => c.id === docCourseId || c.id === selectedCourse || inTerm(c, state.term))
+      .map(c => new Option(c.course_title, c.id)));
     const preferredCourse = (docCourseId && courses.some(c => c.id === docCourseId))
       ? docCourseId
       : (selectedCourse && courses.some(c => c.id === selectedCourse) ? selectedCourse : "");
@@ -3344,6 +3467,11 @@
   // ============================================================
   document.addEventListener("aita-language", () => {
     renderSyllabusDialogMode();
+    if (schoolTerms.current) {
+      renderWorkspacePickers();
+      fillTermChoices($("project-term"), $("project-term").value, true);
+      if (scheduleReview) fillTermChoices($("syllabus-term"), scheduleReview.term);
+    }
     renderSyllabusPanel();
     syncContextLabels();
     updateSyllabusFileLabel();

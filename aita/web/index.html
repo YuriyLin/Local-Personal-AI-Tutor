@@ -71,12 +71,14 @@
       </div>
       <div class="courses-header-controls">
         <div class="semester-anchor-control">
-          <label for="semester-start-input">全學期開學基準日</label>
-          <div class="semester-anchor-row">
-            <input id="semester-start-input" type="date" aria-label="全學期開學基準日">
-            <span id="semester-start-status" class="semester-anchor-status" role="status"></span>
-          </div>
+          <label for="term-select">學期</label>
+          <select id="term-select" class="term-select" aria-label="學期"></select>
         </div>
+        <div id="semester-start-field" class="semester-anchor-control">
+          <label for="semester-start-input">學期開學日</label>
+          <input id="semester-start-input" type="date">
+        </div>
+        <span id="semester-start-status" class="semester-anchor-status" role="status"></span>
         <div id="courses-header-actions" class="courses-header-actions" hidden>
           <button type="button" id="courses-import-syllabus" class="primary">＋ 匯入課綱</button>
           <button type="button" id="courses-create-project-btn" class="ghost-btn">＋ 建立專案</button>
@@ -84,6 +86,10 @@
         </div>
       </div>
     </header>
+    <div id="term-history" class="term-history" hidden>
+      <p id="term-history-text"></p>
+      <button type="button" id="term-history-back" class="cal-notice-btn">回到目前學期</button>
+    </div>
     <section class="courses-overview-section" aria-label="課程總覽">
       <div id="courses-controls" class="courses-controls" hidden>
         <div id="courses-type-filters" class="courses-type-filters" role="group" aria-label="空間類型篩選">
@@ -101,8 +107,8 @@
       </div>
       <div id="courses-filtered-empty" class="courses-filtered-empty" hidden></div>
       <div id="courses-empty" class="courses-empty" hidden>
-        <h3>還沒有建立任何課程或專案</h3>
-        <p>匯入課綱 PDF／截圖讓 BIIBO 自動規劃週次課程，或直接建立競賽／專題專案空間。</p>
+        <h3 id="courses-empty-title">還沒有建立任何課程或專案</h3>
+        <p id="courses-empty-text">匯入課綱 PDF／截圖讓 BIIBO 自動規劃週次課程，或直接建立競賽／專題專案空間。</p>
         <div class="courses-empty-actions">
           <button type="button" id="courses-empty-import" class="primary">＋ 匯入課綱</button>
           <button type="button" id="courses-empty-project" class="ghost-btn">＋ 建立專案</button>
@@ -160,6 +166,7 @@
       </div>
       <div id="jobs" aria-live="polite"></div>
       <div id="syllabus-course-controls" class="syllabus-course-controls" hidden>
+        <select id="workspace-term" aria-label="切換學期"></select>
         <select id="active-course" aria-label="切換空間"></select>
       </div>
       <section id="syllabus-panel" class="syllabus-panel" aria-label="課綱與專案總覽" hidden>
@@ -516,6 +523,10 @@
         </span>
       </label>
       <div id="import-folder-rec" class="import-folder-rec" hidden></div>
+      <div id="import-term-field" class="ce-field" hidden>
+        <label for="import-term">學期</label>
+        <select id="import-term" aria-label="學期"></select>
+      </div>
       <label id="import-folder-label" for="import-folder">歸檔分類（選填）</label><select id="import-folder"><option value="">未分類</option></select>
       <label id="import-original-label" for="original">筆記的原始 PDF（選填）</label><select id="original"><option value="">一般教材</option></select>
       <label id="import-official-wrap" class="checkbox-row"><input id="official" type="checkbox"> <span>這份來源是教師發布的正式規定</span></label>
@@ -529,6 +540,11 @@
       <p id="syllabus-dialog-lead" class="dialog-lead">上傳課綱或貼上內容，由 BIIBO 建立授課週次分類和課程總覽筆記。</p>
       <label for="syllabus-course-title">課程名稱（選填）</label>
       <input id="syllabus-course-title" maxlength="80">
+      <div id="syllabus-import-term-field" class="ce-field">
+        <label for="syllabus-import-term">學期</label>
+        <select id="syllabus-import-term" aria-label="學期"></select>
+        <p id="syllabus-import-term-hint" class="ce-hint" role="status"></p>
+      </div>
       <label for="syllabus-file">課綱檔案或截圖（PDF / 圖片 / MD / TXT）</label>
       <label class="file-picker" id="syllabus-dropzone" for="syllabus-file">
         <input id="syllabus-file" class="file-picker-input" type="file" accept=".pdf,.png,.jpg,.jpeg,.webp,.gif,.md,.txt">
@@ -594,6 +610,10 @@
           <span class="ce-field-label">空間色標</span>
           <div id="project-color-grid" class="ce-color-grid is-compact" role="radiogroup" aria-label="專案色標"></div>
         </div>
+      </div>
+      <div class="ce-field">
+        <label for="project-term">學期</label>
+        <select id="project-term" aria-label="學期"></select>
       </div>
       <label for="project-summary">專案說明／目標（選填）</label>
       <textarea id="project-summary" rows="2" maxlength="320" placeholder="簡述研究目標、競賽指標或背景脈絡，將同步寫入專案總覽筆記…"></textarea>
@@ -1161,6 +1181,10 @@
             <span class="ce-field-label">每週上課星期</span>
             <div id="ce-weekdays" class="ce-weekdays" role="group" aria-label="每週上課星期"></div>
           </div>
+          <div class="ce-field">
+            <label for="ce-term">學期</label>
+            <select id="ce-term" aria-label="學期" data-drop="up"></select>
+          </div>
           <div class="ce-schedule-row">
             <div id="ce-custom-start-field" class="ce-field">
               <div class="ce-field-head">
@@ -1302,11 +1326,16 @@
         <h3 id="syllabus-schedule-title">確認上課日期</h3>
         <div class="syllabus-schedule-grid">
           <div class="ce-field">
+            <label for="syllabus-term">學期</label>
+            <select id="syllabus-term" aria-label="學期"></select>
+            <p id="syllabus-term-hint" class="ce-hint" role="status"></p>
+          </div>
+          <div class="ce-field">
             <label for="syllabus-start-date">開學日（第 1 週）</label>
             <input id="syllabus-start-date" type="date" aria-describedby="syllabus-start-hint">
             <p id="syllabus-start-hint" class="ce-hint"></p>
           </div>
-          <div class="ce-field">
+          <div class="ce-field syllabus-weekdays-field">
             <span class="ce-field-label" id="syllabus-weekdays-label">上課星期</span>
             <div id="syllabus-weekdays" class="ce-weekdays" role="group" aria-labelledby="syllabus-weekdays-label"></div>
             <p id="syllabus-weekdays-hint" class="ce-hint"></p>

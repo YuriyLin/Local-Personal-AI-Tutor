@@ -960,7 +960,7 @@ function renderLibrary() {
       const card = element("div", undefined, "catalog-empty-card");
       const art = element("div", undefined, "empty-art empty-art-library");
       art.append(createMascotVideo("/static/assets/biibo-library-idle.mp4", "/static/assets/biibo-library-empty.jpg", "BIIBO"));
-      const cta = button(tr("＋ 匯入教材"), () => $("import-dialog").showModal(), "primary");
+      const cta = button(tr("＋ 匯入教材"), () => openImportDialog("course"), "primary");
       card.append(
         art,
         element("p", "Your Personal Tutor.", "brand-tagline"),

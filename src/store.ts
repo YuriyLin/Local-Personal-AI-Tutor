@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { readRuntime } from './runtime.js';
 import { CLI_REASONING_LEVELS, DEFAULT_OLLAMA_MODEL, normalizeMineruUrl } from './config.js';
+import { currentTermId, isTermId, termOfDate } from './terms.js';
 export { CLI_REASONING_LEVELS } from './config.js';
 
 export interface Block {
@@ -210,12 +211,19 @@ export interface CoursePlanRecord {
   source_name: string;
   parser_engine?: 'mineru' | 'pdfjs' | 'text';
   workspace_type?: WorkspaceType;
+  /** The school term, such as "2026-1". Only a project may have none: it then shows in every term. */
+  term_id: string | null;
   overview_note_id: string | null;
   overview_document_id: string | null;
   weeks: CourseWeekPlan[];
   exams: CourseExamMilestone[];
   schedule?: CourseSchedule;
   updated_at: string;
+}
+
+/** The start date a plan takes from its term. The plan's own start date, when set, comes before it. */
+export function termStartOf(plan: Pick<CoursePlanRecord, 'term_id'>): string | null {
+  return (plan.term_id && store.calendarSettings.terms[plan.term_id]) || null;
 }
 
 export function inferWorkspaceType(plan: Partial<CoursePlanRecord> & { kind?: unknown } | undefined | null): WorkspaceType {
@@ -267,7 +275,8 @@ export function isDocumentOfficial(
 }
 
 export interface CalendarSettings {
-  semester_start_date: string | null;
+  /** First day of class of each term, by term id. */
+  terms: Record<string, string>;
 }
 
 export type CalendarEventCategory = 'todo' | 'deadline' | 'exam' | 'reminder';
@@ -304,9 +313,7 @@ export const store = {
   documentInfo: new Map<string, DocumentInfoRecord>(),
   personalNotes: new Map<string, PersonalNoteRecord>(),
   coursePlans: new Map<string, CoursePlanRecord>(),
-  calendarSettings: {
-    semester_start_date: null,
-  } as CalendarSettings,
+  calendarSettings: { terms: {} } as CalendarSettings,
   calendarEvents: new Map<string, CalendarEventRecord>(),
   settings: {
     mode: 'hint',
@@ -359,7 +366,8 @@ interface PersistedStore {
   settings: Preferences;
   coursePlans?: CoursePlanRecord[];
   coursePlan?: Omit<CoursePlanRecord, 'id' | 'root_folder_id'> | null;
-  calendarSettings?: CalendarSettings;
+  /** Stores from before terms existed have one start date for every course. */
+  calendarSettings?: Partial<CalendarSettings> & { semester_start_date?: string | null };
   calendarEvents?: CalendarEventRecord[];
   folders: FolderRecord[];
   documentInfo: DocumentInfoRecord[];
@@ -805,18 +813,31 @@ export function loadStore(): boolean {
       return { color, weekdays, start_date_override: startOverride, location, manual_override: manualOverride };
     };
 
+    const savedTerms = data.calendarSettings?.terms;
+    const sharedStart = isIsoDate(data.calendarSettings?.semester_start_date) ? data.calendarSettings!.semester_start_date! : null;
+    // A plan without a term gets the one its dates already come from, so assigning it moves no date.
+    const loadedTerm = (plan: { term_id?: unknown; updated_at?: unknown }, wsType: WorkspaceType, schedule: CourseSchedule): string | null => {
+      if (isTermId(plan.term_id)) return plan.term_id;
+      if (plan.term_id === null && wsType === 'project') return null;
+      const saved = String(plan.updated_at || '').slice(0, 10);
+      const basis = schedule.start_date_override || sharedStart || (isIsoDate(saved) ? saved : null);
+      return basis ? termOfDate(basis) : currentTermId();
+    };
+
     if (Array.isArray(data.coursePlans)) {
       let idx = 0;
       for (const plan of data.coursePlans) {
         if (plan?.id && (Array.isArray(plan.weeks) || plan.workspace_type === 'project')) {
           const wasUntyped = plan.workspace_type === undefined && (plan as { kind?: unknown }).kind === undefined;
           const wsType = inferWorkspaceType(plan);
+          const schedule = normalizeLoadedSchedule(plan.schedule, idx++, wsType, wasUntyped);
           store.coursePlans.set(plan.id, {
             ...plan,
             weeks: Array.isArray(plan.weeks) ? plan.weeks : [],
             workspace_type: wsType,
+            term_id: loadedTerm(plan, wsType, schedule),
             exams: Array.isArray(plan.exams) ? plan.exams : [],
-            schedule: normalizeLoadedSchedule(plan.schedule, idx++, wsType, wasUntyped),
+            schedule,
           });
         }
       }
@@ -833,20 +854,22 @@ export function loadStore(): boolean {
       }
       const wasUntyped = legacy.workspace_type === undefined && (legacy as { kind?: unknown }).kind === undefined;
       const wsType = inferWorkspaceType(legacy);
+      const schedule = normalizeLoadedSchedule(legacy.schedule, 0, wsType, wasUntyped);
       store.coursePlans.set('legacy-course', {
         ...legacy,
         id: 'legacy-course',
         root_folder_id: root,
         workspace_type: wsType,
+        term_id: loadedTerm(legacy, wsType, schedule),
         exams: Array.isArray(legacy.exams) ? legacy.exams : [],
-        schedule: normalizeLoadedSchedule(legacy.schedule, 0, wsType, wasUntyped),
+        schedule,
       });
     }
 
     store.calendarSettings = {
-      semester_start_date: isIsoDate(data.calendarSettings?.semester_start_date)
-        ? data.calendarSettings!.semester_start_date
-        : null,
+      terms: savedTerms && typeof savedTerms === 'object'
+        ? Object.fromEntries(Object.entries(savedTerms).filter(([id, date]) => isTermId(id) && isIsoDate(date)))
+        : sharedStart ? { [termOfDate(sharedStart)]: sharedStart } : {},
     };
 
     store.calendarEvents.clear();
@@ -890,6 +913,13 @@ export function loadStore(): boolean {
     store.chunkerVersion = typeof data.chunker_version === 'string' && data.chunker_version.trim()
       ? data.chunker_version.trim()
       : null;
+    if (!savedTerms && (store.coursePlans.size || sharedStart)) {
+      // First start with terms: keep the previous file, then save, so this runs once.
+      const stamp = new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15);
+      const backup = path.join(DATA_DIR, `biibo-store.before-terms.${stamp}.json`);
+      if (!fs.existsSync(backup)) fs.copyFileSync(STORE_FILE, backup, fs.constants.COPYFILE_EXCL);
+      persistStoreNow();
+    }
     return true;
   } catch (err) {
     throw new Error('Could not open the BIIBO store. Restore a valid backup before starting.', { cause: err });

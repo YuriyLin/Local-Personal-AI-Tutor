@@ -17,7 +17,9 @@ import {
   isCliProvider,
   persistStoreNow,
   store,
+  termStartOf,
 } from './store.js';
+import { inTerm, isTermId, todayIsoDate } from './terms.js';
 import { otherCourseFolders, StudyHttpError } from './study.js';
 import { isAnnouncement, resolveCourseTimeline, undescribedExamWeeks } from './timeline.js';
 
@@ -33,6 +35,8 @@ export interface SmartScheduleGoals {
 
 export interface SmartSchedulePlanInput {
   scope?: unknown;
+  /** Limits the scope "all" to one term, together with the projects that belong to every term. */
+  term_id?: unknown;
   start_date?: unknown;
   horizon_days?: unknown;
   daily_limit?: unknown;
@@ -79,11 +83,6 @@ export interface SmartSchedulePlanResult {
 
 function pad2(n: number): string {
   return String(n).padStart(2, '0');
-}
-
-export function todayIsoDate(): string {
-  const now = new Date();
-  return `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}`;
 }
 
 function diffDaysIso(fromIso: string, toIso: string): number {
@@ -156,7 +155,8 @@ export async function generateSmartSchedulePlan(input: SmartSchedulePlanInput): 
   const scope = typeof input.scope === 'string' && input.scope.trim() ? input.scope.trim() : 'all';
   let targetCourses: CoursePlanRecord[];
   if (scope === 'all') {
-    targetCourses = [...store.coursePlans.values()];
+    const termId = input.term_id;
+    targetCourses = [...store.coursePlans.values()].filter((plan) => !isTermId(termId) || inTerm(plan, termId));
   } else {
     const chosen = store.coursePlans.get(scope);
     if (!chosen) {
@@ -199,13 +199,12 @@ export async function generateSmartSchedulePlan(input: SmartSchedulePlanInput): 
     candidates.push(c);
   };
 
-  const anchorGlobal = store.calendarSettings.semester_start_date;
   const maxDeadlineLookahead = addUtcDays(endDate, 14) || endDate;
   const warnings: SmartScheduleWarning[] = [];
   // Exam days of every course, including those outside the scope: study tasks avoid them when they can.
   const examDays = new Set<string>();
   for (const plan of store.coursePlans.values()) {
-    const timeline = resolveCourseTimeline(plan, anchorGlobal);
+    const timeline = resolveCourseTimeline(plan, termStartOf(plan));
     for (const milestone of timeline.milestones) {
       if (milestone.kind === 'exam' && milestone.resolved_date) examDays.add(milestone.resolved_date);
     }
@@ -219,7 +218,7 @@ export async function generateSmartSchedulePlan(input: SmartSchedulePlanInput): 
 
   for (const plan of targetCourses) {
     const wsType = inferWorkspaceType(plan);
-    const timeline = resolveCourseTimeline(plan, anchorGlobal);
+    const timeline = resolveCourseTimeline(plan, termStartOf(plan));
     const { anchor } = timeline;
     if (wsType === 'course' && plan.weeks.length && !anchor && (goals.deadlines || goals.material_gaps)) {
       warnings.push({ code: 'missing_start_date', course_id: plan.id, course_title: plan.course_title, items: [] });
@@ -722,15 +721,19 @@ export function applySmartScheduleTasks(input: {
 export function clearSmartScheduleEvents(filter?: {
   course_id?: unknown;
   batch_id?: unknown;
+  term_id?: unknown;
 }): { deleted_count: number; kept_count: number } {
   const courseId = typeof filter?.course_id === 'string' && filter.course_id.trim() ? filter.course_id.trim() : null;
   const batchId = typeof filter?.batch_id === 'string' && filter.batch_id.trim() ? filter.batch_id.trim() : null;
+  const termId = filter?.term_id;
   let deletedCount = 0;
   let keptCount = 0;
   for (const [id, evt] of store.calendarEvents.entries()) {
     if (evt.source !== 'smart_schedule') continue;
     if (courseId && evt.course_id !== courseId) continue;
     if (batchId && evt.batch_id !== batchId) continue;
+    const plan = evt.course_id ? store.coursePlans.get(evt.course_id) : undefined;
+    if (isTermId(termId) && plan && !inTerm(plan, termId)) continue;
     // Completed or edited suggestions belong to the user now, as in applySmartScheduleTasks.
     if (evt.completed || evt.updated_at !== evt.created_at) {
       keptCount++;

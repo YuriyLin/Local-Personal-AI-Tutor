@@ -23,6 +23,7 @@ import {
 import { sanitizeLatexDelimiters } from './markdown.js';
 import { appendSections, mergeOverview } from './overviewNote.js';
 import { outlineSyllabus } from './syllabus.js';
+import { currentTermId, isTermId, startDateFitsTerm, termOfDate } from './terms.js';
 import {
   StudyHttpError,
   buildOverviewMarkdown,
@@ -199,7 +200,7 @@ export function addUtcDays(isoDate: string, deltaDays: number): string | null {
 
 /**
  * Projects a course's Week N onto actual ISO YYYY-MM-DD dates using the Monday of the
- * anchor week (effectiveStart = start_date_override || semester_start_date) plus weekdays (0=Sun..6=Sat).
+ * anchor week (effectiveStart = start_date_override || the first day of its term) plus weekdays (0=Sun..6=Sat).
  */
 export function projectWeekDates(
   effectiveStart: string | null,
@@ -318,6 +319,20 @@ export function syllabusTermYear(text: string): number | null {
   if (roc) return Number(roc[1]) + 1911 + (/[2二下]/.test(roc[2] || '') ? 1 : 0);
   const years = [...new Set([...normalized.slice(0, 1500).matchAll(/(?<!\d)(20[2-4]\d)(?!\d)/g)].map((match) => Number(match[1])))];
   return years.length === 1 ? years[0] : null;
+}
+
+/** The date of the first dated week in a syllabus. Without a written year, only its month and day mean anything. */
+export function firstSyllabusDate(text: string): { date: string; has_year: boolean } | null {
+  const { table, weeks } = outlineSyllabus(text);
+  const written = table?.length ? table.map((row) => row.date) : weeks.flatMap((week) => week.items);
+  for (const item of written) {
+    const full = parseExplicitDate(item);
+    if (full) return { date: full, has_year: true };
+    // 2000 is a leap year, so "Feb. 29" is read too.
+    const short = parseExplicitDate(item, 2000);
+    if (short) return { date: short, has_year: false };
+  }
+  return null;
 }
 
 const WEEKDAY_MENTIONS: Array<[RegExp, number]> = [
@@ -484,6 +499,7 @@ export interface CourseMutationPayload {
   workspace_type?: unknown;
   kind?: unknown;
   course_title?: unknown;
+  term_id?: unknown;
   summary?: unknown;
   schedule?: {
     color?: unknown;
@@ -495,6 +511,30 @@ export interface CourseMutationPayload {
   stages?: EditableStageInput[];
   sync_stages?: unknown;
   exams?: EditableExamInput[];
+}
+
+/** Reads the term of a course or project. Only a project can have none. */
+function resolvePayloadTerm(
+  payload: CourseMutationPayload,
+  workspaceType: WorkspaceType,
+  startDate: string | null,
+  previous?: CoursePlanRecord,
+): string | null {
+  const raw = payload.term_id === undefined ? previous?.term_id : payload.term_id;
+  if (isTermId(raw)) return raw;
+  if (raw === null || raw === '') {
+    if (workspaceType === 'project') return null;
+    if (payload.term_id !== undefined) throw new StudyHttpError(422, isEn() ? 'A course needs a term.' : '課程必須屬於一個學期。');
+  } else if (raw !== undefined) {
+    throw new StudyHttpError(422, isEn() ? 'Unknown term.' : '無法辨識這個學期。');
+  }
+  return startDate ? termOfDate(startDate) : currentTermId();
+}
+
+/** The first course that states its start date also sets it for a term that has none yet. */
+export function fillTermStart(termId: string | null, startDate: string | null): void {
+  const { terms } = store.calendarSettings;
+  if (termId && startDate && !terms[termId] && startDateFitsTerm(termId, startDate)) terms[termId] = startDate;
 }
 
 function resolvePayloadWorkspaceType(
@@ -734,6 +774,7 @@ export async function createManualCourse(payload: CourseMutationPayload) {
     manual_override: true,
   };
   const schedule = validateCourseScheduleInput(payload.schedule, defaultSchedule, workspaceType);
+  const termId = resolvePayloadTerm(payload, workspaceType, schedule.start_date_override);
 
   const rootFolder: FolderRecord = { id: uuidHex(), name: courseTitle, parent_id: null };
   store.folders.set(rootFolder.id, rootFolder);
@@ -851,6 +892,7 @@ export async function createManualCourse(payload: CourseMutationPayload) {
         : (en ? 'Manual Course Plan' : '手動建立課程'),
     parser_engine: 'text',
     workspace_type: workspaceType,
+    term_id: termId,
     overview_note_id: overview.noteId,
     overview_document_id: overview.docId,
     weeks,
@@ -860,9 +902,7 @@ export async function createManualCourse(payload: CourseMutationPayload) {
   };
 
   store.coursePlans.set(plan.id, plan);
-  if (workspaceType === 'course' && !store.calendarSettings.semester_start_date && schedule.start_date_override) {
-    store.calendarSettings.semester_start_date = schedule.start_date_override;
-  }
+  if (workspaceType === 'course') fillTermStart(plan.term_id, schedule.start_date_override);
   persistStoreNow();
 
   return {
@@ -910,6 +950,7 @@ export async function updateFullCourse(courseId: string, payload: CourseMutation
   const existingSchedule = ensureCourseSchedule(previous);
   const workspaceType = resolvePayloadWorkspaceType(payload, previous);
   const schedule = validateCourseScheduleInput(payload.schedule, existingSchedule, workspaceType);
+  const termId = resolvePayloadTerm(payload, workspaceType, schedule.start_date_override, previous);
 
   const reservedFolders = otherCourseFolders(previous.id);
   let rootFolder = previous.root_folder_id ? store.folders.get(previous.root_folder_id) : undefined;
@@ -1171,6 +1212,7 @@ export async function updateFullCourse(courseId: string, payload: CourseMutation
     course_title: courseTitle,
     summary,
     workspace_type: workspaceType,
+    term_id: termId,
     overview_note_id: overview.noteId,
     overview_document_id: overview.docId,
     weeks: nextWeeks,
@@ -1281,14 +1323,19 @@ export function deleteCoursePlan(courseId: string): { deleted: boolean } {
   return { deleted: true };
 }
 
-export function updateCalendarSettings(input: { semester_start_date?: unknown }) {
-  const raw = input.semester_start_date;
-  if (raw === null || raw === '') {
-    store.calendarSettings.semester_start_date = null;
-  } else if (isValidIsoDate(raw)) {
-    store.calendarSettings.semester_start_date = raw;
+/** Sets or clears the first day of class of one term. Other terms keep theirs. */
+export function updateCalendarSettings(input: { term_id?: unknown; start_date?: unknown }) {
+  const en = isEn();
+  const { term_id: termId, start_date: start } = input;
+  if (!isTermId(termId)) throw new StudyHttpError(422, en ? 'Unknown term.' : '無法辨識這個學期。');
+  if (start === null || start === '') {
+    delete store.calendarSettings.terms[termId];
+  } else if (!isValidIsoDate(start)) {
+    throw new StudyHttpError(422, en ? 'Invalid start date (YYYY-MM-DD).' : '開學日格式須為 YYYY-MM-DD。');
+  } else if (!startDateFitsTerm(termId, start)) {
+    throw new StudyHttpError(422, en ? 'This date is not in the selected term. Choose another date or switch terms.' : '這個日期不在選定的學期內，請改選日期或切換學期。');
   } else {
-    throw new StudyHttpError(422, isEn() ? 'Invalid semester start date (YYYY-MM-DD).' : '全學期開學基準日格式須為 YYYY-MM-DD。');
+    store.calendarSettings.terms[termId] = start;
   }
   persistStoreNow();
   return store.calendarSettings;

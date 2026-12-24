@@ -1,6 +1,7 @@
 import { ensureCourseSchedule, isValidIsoDate, parseExplicitDate, projectWeekDates } from './courses.js';
 import { DATE_TOKEN, syllabusEventType, type SyllabusTableRow } from './syllabus.js';
 import type { CourseExamMilestone, CoursePlanRecord, CourseWeekPlan } from './store.js';
+import { termMiddle } from './terms.js';
 
 // Single place that turns a course plan into calendar dates. The API sends the result to the browser and
 // the scheduler reads it directly, so the calendar and the suggested study plan never disagree.
@@ -104,7 +105,8 @@ export function resolveCourseTimeline(plan: CoursePlanRecord, semesterStart: str
   const exams: CourseExamMilestone[] = Array.isArray(plan.exams) ? plan.exams : [];
   const anchor = schedule.start_date_override || (isValidIsoDate(semesterStart) ? semesterStart : null);
   const saved = String(plan.updated_at || '').slice(0, 10);
-  const reference = isValidIsoDate(saved) ? saved : new Date().toISOString().slice(0, 10);
+  const reference = plan.term_id ? termMiddle(plan.term_id)
+    : isValidIsoDate(saved) ? saved : new Date().toISOString().slice(0, 10);
 
   const weekDates = new Map<number, string[]>();
   for (const week of weeks) weekDates.set(week.week_number, anchor ? projectWeekDates(anchor, week.week_number, schedule.weekdays) : []);

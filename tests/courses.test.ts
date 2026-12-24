@@ -201,7 +201,7 @@ test('calendar settings, custom events, and course schedules persist across stor
   const fileSnap = snapshotStoreFile();
   try {
     assert.equal(COURSE_PALETTE.length, 8);
-    updateCalendarSettings({ semester_start_date: '2026-09-07', week_starts_on: 1 });
+    updateCalendarSettings({ term_id: '2026-1', start_date: '2026-09-07' });
     const { plan: course } = await createManualCourse({
       course_title: 'Convex Optimization',
       schedule: { color: 'terracotta', weekdays: [1, 3], location: 'EE 105' },
@@ -221,10 +221,10 @@ test('calendar settings, custom events, and course schedules persist across stor
     // Clear in-memory maps and reload from ./data/biibo-store.json
     store.coursePlans.clear();
     store.calendarEvents.clear();
-    store.calendarSettings = { semester_start_date: null, week_starts_on: 1 };
+    store.calendarSettings = { terms: {} };
     loadStore();
 
-    assert.equal(store.calendarSettings.semester_start_date, '2026-09-07');
+    assert.deepEqual(store.calendarSettings.terms, { '2026-1': '2026-09-07' });
     const restoredCourse = store.coursePlans.get(course.id);
     assert.ok(restoredCourse);
     assert.equal(restoredCourse.schedule?.color, 'terracotta');

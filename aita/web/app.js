@@ -3,9 +3,11 @@ const $ = id => document.getElementById(id);
 const state = {
   documents: [],
   folders: [],
+  courses: [],
   chats: [],
   records: [],
   conversation: "",
+  term: "",
   document: "",
   selected: "",
   turns: [],
@@ -21,6 +23,85 @@ const state = {
   effectiveMineruUrl: "http://127.0.0.1:8000"
 };
 const labels = {pdf:"原始 PDF",note:"課程筆記",personal:"個人筆記",text:"文字教材"};
+// ---- School terms (same rules as src/terms.ts) ----
+// The course page and the workspace share one selected term. The server sends which terms exist.
+let schoolTerms = { current: "", list: [], choices: [], starts: {} };
+let termChoice = null;
+
+function setSchoolTerms(data) {
+  if (data?.current) schoolTerms = data;
+}
+const inTerm = (item, id) => id === "all" || !item?.term_id || item.term_id === id;
+const termOfYearMonth = (year, month) => month >= 8 ? `${year}-1` : month === 1 ? `${year - 1}-1` : `${year - 1}-2`;
+
+function termLabel(id) {
+  if (!id) return english() ? "Every term" : "不分學期";
+  const [year, semester] = id.split("-").map(Number);
+  return english()
+    ? `${year}–${String(year + 1).slice(2)} · Semester ${semester}`
+    : `${year - 1911} 學年度${semester === 1 ? "上" : "下"}學期`;
+}
+
+function startDateFitsTerm(id, date) {
+  const [year, semester] = id.split("-").map(Number);
+  return semester === 1
+    ? date >= `${year}-07-01` && date <= `${year + 1}-01-31`
+    : date >= `${year + 1}-01-01` && date <= `${year + 1}-07-31`;
+}
+
+/** The term on screen, or "all". A choice from before the current term changed no longer counts. */
+function selectedTerm() {
+  const { current, list } = schoolTerms;
+  const saved = termChoice ??= readLocal("biibo-term", {});
+  if (saved.current !== current) return current;
+  return saved.id === "all" || list.some(term => term.id === saved.id) ? saved.id : current;
+}
+function selectTerm(id) {
+  termChoice = { id, current: schoolTerms.current };
+  try { saveLocal("biibo-term", termChoice); } catch { /* the choice applies until reload */ }
+}
+/** The term for something new: the one on screen, or the current one when every term is shown. */
+const termForNew = () => selectedTerm() === "all" ? schoolTerms.current : selectedTerm();
+
+/** Fills a term menu. Terms before the current one form their own group, newest first. */
+function fillTermSelect(select, terms, value, { all = false, none = false } = {}) {
+  const option = ({ id, count }) => new Option(termLabel(id)
+    + (id === schoolTerms.current ? (english() ? " (current)" : "（目前）")
+      : count ? (english() ? ` (${count})` : `（${count}）`) : ""), id);
+  const past = terms.filter(term => term.id < schoolTerms.current);
+  const nodes = terms.filter(term => term.id >= schoolTerms.current).map(option);
+  if (none) nodes.unshift(new Option(termLabel(null), ""));
+  if (all) nodes.push(new Option(english() ? "All terms" : "全部學期", "all"));
+  if (past.length) {
+    const group = element("optgroup");
+    group.label = english() ? "Past terms" : "歷史學期";
+    group.append(...past.map(option));
+    nodes.push(group);
+  }
+  select.replaceChildren(...nodes);
+  select.value = value;
+}
+/** A term menu for assigning a course or project. */
+function fillTermChoices(select, value, none = false) {
+  const ids = schoolTerms.choices.includes(value) || !value ? schoolTerms.choices : [...schoolTerms.choices, value];
+  fillTermSelect(select, ids.map(id => ({ id })), value ?? "", { none });
+}
+
+/** The term menu of a syllabus import. By default BIIBO reads the term from the syllabus. */
+function fillSyllabusImportTerm() {
+  const select = $("syllabus-import-term");
+  fillTermChoices(select, "");
+  select.prepend(new Option(english() ? "Detect automatically" : "自動判斷", ""));
+  select.value = "";
+  renderSyllabusImportTermHint();
+}
+function renderSyllabusImportTermHint() {
+  const fallback = termLabel(termForNew());
+  $("syllabus-import-term-hint").textContent = $("syllabus-import-term").value ? ""
+    : english() ? `Uses the term or dates in the syllabus. If there are none, ${fallback}.`
+      : `依課綱寫的學期或日期判斷，都沒有時放進 ${fallback}。`;
+}
+
 const modes = {hint:"先給提示",concept:"解釋概念",debug:"協助除錯",ask:"直接提問"};
 const json = data => ({headers:{"Content-Type":"application/json"},body:JSON.stringify(data)});
 
@@ -837,7 +918,12 @@ function showTurns() {
 }
 async function refreshChats() {
   state.chats = await get("/api/conversations");
-  $("chats").replaceChildren(new Option(tr("新對話"),""),...state.chats.map(c => new Option(c.title,c.id)));
+  renderChatOptions();
+}
+/** Lists the conversations of the workspace's term. The open one stays listed; the rest are in the conversation manager. */
+function renderChatOptions() {
+  const chats = state.chats.filter(c => c.id === state.conversation || inTerm(c, state.term || "all"));
+  $("chats").replaceChildren(new Option(tr("新對話"),""),...chats.map(c => new Option(c.title,c.id)));
   $("chats").value = state.conversation;
 }
 async function changeChat(key) {
@@ -1154,7 +1240,10 @@ function selectIntakeTab(panel, focus = false) {
 
 function showIntakeDialog(panel) {
   selectIntakeTab(panel);
-  if (!$("import-dialog").open) $("import-dialog").showModal();
+  if (!$("import-dialog").open) {
+    fillSyllabusImportTerm();
+    $("import-dialog").showModal();
+  }
   $(`intake-${panel}-tab`)?.focus();
 }
 window.showIntakeDialog = showIntakeDialog;
@@ -1210,6 +1299,34 @@ function syncOfficialCheckboxWithFolder() {
   }
 }
 
+/** The term of the course that holds a folder, or "" for folders outside courses and projects without a term. */
+function termOfFolder(id) {
+  const path = folderPath(id);
+  return state.courses.find(course => course.root_folder_id && path.includes(course.root_folder_id))?.term_id || "";
+}
+
+/** Lists the folders of the chosen term. With every term shown, each term is a group of its own. */
+function fillImportFolders(value) {
+  const select = $("import-folder");
+  const personal = importKindContext === "personal";
+  const term = personal ? "all" : $("import-term").value || "all";
+  const shared = [];
+  const byTerm = new Map();
+  for (const option of folderOptions("未分類", personal ? "personal" : "course")) {
+    const own = option.value ? termOfFolder(option.value) : "";
+    if (!own || own === term) shared.push(option);
+    else if (term === "all") byTerm.set(own, [...(byTerm.get(own) || []), option]);
+  }
+  const groups = [...byTerm].sort(([a], [b]) => b.localeCompare(a)).map(([id, options]) => {
+    const group = element("optgroup");
+    group.label = termLabel(id);
+    group.append(...options);
+    return group;
+  });
+  select.replaceChildren(...shared, ...groups);
+  select.value = [...select.options].some(option => option.value === value) ? value : "";
+}
+
 function openImportDialog(kind = "", preselectedFolderId = "") {
   importKindContext = kind || "";
   $("import-form").reset();
@@ -1220,14 +1337,10 @@ function openImportDialog(kind = "", preselectedFolderId = "") {
     $("import-folder-rec").hidden = true;
     $("import-folder-rec").replaceChildren();
   }
-  const folderSelect = $("import-folder");
-  if (folderSelect && typeof folderOptions === "function") {
-    const group = kind === "personal" ? "personal" : "course";
-    folderSelect.replaceChildren(...folderOptions("未分類", group));
-    folderSelect.value = preselectedFolderId && [...folderSelect.options].some(o => o.value === preselectedFolderId)
-      ? preselectedFolderId
-      : "";
-  }
+  const usedTerms = schoolTerms.list.filter(term => term.count);
+  fillTermSelect($("import-term"), usedTerms, (preselectedFolderId && termOfFolder(preselectedFolderId)) || state.term || "all", { all: true });
+  $("import-term-field").hidden = kind === "personal" || usedTerms.length < 2;
+  fillImportFolders(preselectedFolderId);
   const fileInput = $("material-file");
   const officialWrap = $("import-official-wrap");
   const originalLabel = $("import-original-label");
@@ -1278,18 +1391,25 @@ document.querySelectorAll("[data-close]").forEach(b => b.addEventListener("click
 $("import-open").addEventListener("click",() => openImportDialog(""));
 $("catalog-import").addEventListener("click",() => openImportDialog(""));
 document.querySelectorAll(".empty-import-trigger").forEach(b => b.addEventListener("click",() => openImportDialog("")));
+function recommendFolderForFile() {
+  const file = $("material-file").files[0];
+  if (file && importKindContext !== "personal" && typeof window.recommendImportFolder === "function") {
+    window.recommendImportFolder(file.name, $("preview").hidden ? "" : $("preview").textContent).catch(() => {});
+  }
+}
+$("import-term").addEventListener("change", () => {
+  fillImportFolders($("import-folder").value);
+  $("import-folder-rec").hidden = true;
+  syncOfficialCheckboxWithFolder();
+  recommendFolderForFile();
+});
+$("syllabus-import-term").addEventListener("change", renderSyllabusImportTermHint);
 $("material-file").addEventListener("change",async () => {
   updateMaterialFileLabel();
   const f = $("material-file").files[0];
   $("preview").hidden = !f || !/\.(md|txt)$/i.test(f.name);
-  let previewText = "";
-  if (!$("preview").hidden) {
-    previewText = await f.slice(0,5000).text();
-    $("preview").textContent = previewText;
-  }
-  if (f && importKindContext !== "personal" && typeof window.recommendImportFolder === "function") {
-    window.recommendImportFolder(f.name, previewText).catch(() => {});
-  }
+  if (!$("preview").hidden) $("preview").textContent = await f.slice(0,5000).text();
+  recommendFolderForFile();
 });
 $("import-form").addEventListener("reset", () => {
   queueMicrotask(() => {
@@ -2583,8 +2703,24 @@ function enhanceBrandSelect(select) {
     if (ariaLabel) trigger.setAttribute("aria-label", ariaLabel);
 
     menu.replaceChildren();
+    let group = null;
+    let groupBox = null;
     for (let i = 0; i < select.options.length; i++) {
       const opt = select.options[i];
+      const parent = opt.parentElement.tagName === "OPTGROUP" ? opt.parentElement : null;
+      if (parent !== group) {
+        group = parent;
+        groupBox = null;
+        if (parent) {
+          groupBox = element("div", undefined, "biibo-select-group");
+          groupBox.setAttribute("role", "group");
+          groupBox.setAttribute("aria-label", parent.label);
+          const heading = element("span", parent.label, "biibo-select-group-label");
+          heading.setAttribute("aria-hidden", "true");
+          groupBox.append(heading);
+          menu.append(groupBox);
+        }
+      }
       const item = element("button", undefined, "biibo-select-option");
       item.type = "button";
       item.setAttribute("role", "option");
@@ -2610,7 +2746,7 @@ function enhanceBrandSelect(select) {
         trigger.focus();
         if (changed) select.dispatchEvent(new Event("change", { bubbles: true }));
       });
-      menu.append(item);
+      (groupBox || menu).append(item);
     }
   };
 

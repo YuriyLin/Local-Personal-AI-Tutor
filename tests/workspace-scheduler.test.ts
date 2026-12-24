@@ -42,7 +42,7 @@ function clearAllStore() {
   store.personalNotes.clear();
   store.coursePlans.clear();
   store.calendarEvents.clear();
-  store.calendarSettings = { semester_start_date: null };
+  store.calendarSettings = { terms: {} };
   store.turns = [];
   store.conversations.clear();
 }
