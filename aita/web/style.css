@@ -3711,6 +3711,8 @@ input[type="checkbox"] { width: 1.05rem; height: 1.05rem; min-height: auto; acce
 }
 .quiz-option {
   width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
   display: flex;
   align-items: flex-start;
   gap: 0.68rem;
