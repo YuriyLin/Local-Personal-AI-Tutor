@@ -941,11 +941,13 @@ article {
 .block th { background: var(--bg-subtle); font-weight: 600; }
 .schedule-table-wrap { overflow-x: auto; margin: 0.75rem 0; }
 .schedule-table-wrap > table { display: table; width: 100%; min-width: 38rem; margin: 0; }
-.schedule-table-wrap :is(th, td):is(:first-child, :nth-child(2), :last-child) {
+.schedule-table-wrap :is(th, td) { overflow-wrap: break-word; }
+.schedule-table-wrap :is(th, td):is(:first-child, :nth-child(2)) {
   white-space: nowrap;
-  overflow-wrap: normal;
   word-break: keep-all;
 }
+.schedule-table-wrap :is(th, td):is(:nth-child(3), :nth-child(4)) { min-width: 8.5rem; }
+.schedule-table-wrap :is(th, td):last-child { min-width: 6.5rem; }
 
 pre, .math.block { overflow: auto; max-width: 100%; }
 pre {
@@ -2764,6 +2766,7 @@ input[type="checkbox"] { width: 1.05rem; height: 1.05rem; min-height: auto; acce
 .syllabus-meta-row { display: flex; align-items: center; gap: 0.35rem; flex-wrap: wrap; }
 .syllabus-header-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 0.35rem;
   margin-inline-start: auto;
 }
@@ -2835,6 +2838,8 @@ input[type="checkbox"] { width: 1.05rem; height: 1.05rem; min-height: auto; acce
   flex-direction: column;
   align-items: stretch;
   text-align: left;
+  white-space: normal;
+  overflow-wrap: break-word;
   gap: 0.16rem;
   min-height: auto;
   padding: 0.48rem 0.62rem;
@@ -2876,6 +2881,7 @@ input[type="checkbox"] { width: 1.05rem; height: 1.05rem; min-height: auto; acce
   gap: 0.4rem;
 }
 .week-card-label {
+  flex: none;
   font-family: var(--font-display);
   font-size: 0.75rem;
   font-weight: 700;
@@ -2883,6 +2889,7 @@ input[type="checkbox"] { width: 1.05rem; height: 1.05rem; min-height: auto; acce
   font-variant-numeric: tabular-nums;
 }
 .week-card-status {
+  text-align: end;
   font-size: 0.71rem;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
@@ -3975,6 +3982,11 @@ input[type="checkbox"] { width: 1.05rem; height: 1.05rem; min-height: auto; acce
   .reader-right { margin-inline-start: 0; justify-content: flex-start; }
   .quiz-active-card { grid-template-columns: 1fr; }
   .quiz-active-actions { flex-wrap: wrap; }
+}
+
+@media (max-width: 480px) {
+  .masthead-actions { flex-wrap: wrap; max-width: 100%; gap: 0; }
+  .masthead-actions button, .masthead-actions .nav-link-btn { padding-inline: 0.34rem; }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -5578,18 +5590,13 @@ input[type="checkbox"] { width: 1.05rem; height: 1.05rem; min-height: auto; acce
 }
 
 /* Semantic Color Dots in Custom Brand Selects */
-.biibo-select-label,
-.biibo-option-text {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.45rem;
-  min-width: 0;
-}
 .biibo-option-dot {
+  display: inline-block;
   width: 8px;
   height: 8px;
+  margin-inline-end: 0.45rem;
   border-radius: 50%;
-  flex-shrink: 0;
+  vertical-align: 0.06em;
 }
 
 /* Responsive Course Management & Calendar */
