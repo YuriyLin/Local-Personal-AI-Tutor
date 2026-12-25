@@ -6,33 +6,49 @@
 
 BIIBO brings lecture slides, PDFs, notes, and AI chats into one workspace. Course materials and answers can be linked to their original pages. Citation labels identify supplied passages; they do not guarantee that an answer is correct or supported by the passage.
 
+> **Get the app:** download the [desktop version for Windows or macOS](https://github.com/YuriyLin/Local-Personal-AI-Tutor/releases/latest) ([details](#desktop-app-windows--macos)), or [run it from source](#quick-start).
+
 ---
 
-## Highlights & Demo
+## Core Features
 
-### 1. Unified Three-Pane Workspace & Course Library
+The screenshots use demo courses written for this README. The tutor replies, note draft and quiz in them were generated on one computer by the local model `qwen3.5:9b-q4_K_M`.
 
-Browse all courses and materials in `/library` with instant search and type filtering (12 cards at a time, with more loading as you scroll), then open the three-pane workspace to navigate weekly course folders, read original PDFs or parsed content on the exact same physical page, highlight in four colors, and chat with BIIBO side by side.
+### 1. Three-Pane Workspace & Material Library
 
-**Study Workspace**
+Course folders on the left, the PDF in the middle, the tutor or your notes on the right. Switch between the original PDF and the parsed content of the same physical page, highlight in four colors, and ask about the page you are reading.
 
-![BIIBO Workspace](docs/demo/workspace.png)
+![Workspace with course weeks, a lecture slide and a cited tutor answer](docs/demo/workspace.en.png)
 
-**Material Library (`/library`)**
+The library (`/library`) shows every course file and note as a card, with search and a type filter. It lists 12 cards at a time and loads more as you scroll.
 
-![BIIBO Material Library](docs/demo/library.png)
+![Material library](docs/demo/library.en.png)
 
-### 2. Automated Syllabus Planning & Weekly Pre-Class Preview
+### 2. From a Syllabus to a Term Plan
 
-Upload a syllabus (PDF, screenshot, clipboard image `Ctrl+V`/`Cmd+V`, Markdown, or TXT) to run BIIBO's **3-stage automated pipeline** (`MinerU parsing → LLM planning → weekly folders & pinned overview note`). BIIBO adapts flexibly to any course schedule—skipping empty slide folders for holidays, exams, or peer-review weeks—and lets you trigger one-click weekly pre-class previews with KaTeX math summaries.
+Upload a syllabus as a PDF, screenshot, Markdown or TXT file, or paste text or a picture (`Ctrl+V`/`Cmd+V`). BIIBO reads it with MinerU, plans the weeks with the selected model, then creates the weekly folders and a pinned overview note. It follows the actual schedule and creates no slide folders for holidays, exams or peer-review weeks. Before a class, open a week to generate a preview with its key concepts and formulas.
 
-![Automated Syllabus Overview & Weekly Preview](docs/demo/syllabus-preview.png)
+After the import, BIIBO lists the term, start date, class days, exams and deadlines it found, so you can correct them before you open the calendar. **Smart Schedule** then proposes study tasks from upcoming deadlines, project stages, missing slides and quiz mistakes. You can edit or untick each task before applying it.
 
-### 3. Page-Cited AI Tutor (Hints, Concepts, Debugging & Ask)
+| Check the dates found in the syllabus | Review study tasks before applying them |
+| :---: | :---: |
+| ![Confirming the term, class days and exams after a syllabus import](docs/demo/syllabus-confirm.en.png) | ![Smart Schedule preview with editable tasks](docs/demo/smart-schedule.en.png) |
 
-Click **Ask this page** or highlight any passage to ask BIIBO in **Hint**, **Concept**, **Debug**, or **Ask** mode. When evidence is available, answers may include citations (`S1`, `S2`, ...) and expandable excerpts. Check the excerpt against the answer; when evidence is insufficient, the tutor may abstain. In Hint and Debug mode it instead gives a hint based only on what you wrote, without citations, and says that the material does not cover the question.
+### 3. Courses, Projects & Calendar by Term
 
-**Hints that follow your progress.** Hint and Debug mode have three tiers: direction, concrete steps, and a key example: a code skeleton of at most 10 lines, or a small worked example when the question needs no programming. There is no button for more hints. Before each reply, the model reads the dialogue and works out whether you are still on the same problem, what you think, and what you have tried. If you are still stuck, the next hint goes up one tier; a new question starts again at Tier 1; asking for the finished answer keeps the current tier. The next hint builds on your idea and avoids what you already tried.
+One page holds the courses and projects of a term, with slide progress, the next deadline and a shared monthly calendar. Switch terms to return to earlier courses. Projects use stage folders and milestones instead of weeks, and can start from a built-in template.
+
+![Course cards and the monthly calendar](docs/demo/courses.en.png)
+
+### 4. An AI Tutor That Cites Pages and Guides Step by Step
+
+Choose **Ask about this page** or select a passage, then pick a mode: **Give a hint**, **Explain a concept**, **Help debug** or **Ask directly**. When evidence is available, answers may include citations (`S1`, `S2`, ...) that open the source page, with expandable excerpts. Check the excerpt against the answer; when evidence is insufficient, the tutor may abstain. In **Give a hint** and **Help debug** it instead gives a hint based only on what you wrote, without citations, and says that the material does not cover the question.
+
+| Hints that follow your progress | Questions about a picture |
+| :---: | :---: |
+| ![A Tier 2 hint below the progress card](docs/demo/progress.en.png) | ![A tutor hint about a pasted training curve](docs/demo/picture.en.png) |
+
+**Hints that follow your progress.** **Give a hint** and **Help debug** have three tiers: direction, concrete steps, and a key example: a code skeleton of at most 10 lines, or a small worked example when the question needs no programming. There is no button for more hints. Before each reply, the model reads the dialogue and works out whether you are still on the same problem, what you think, and what you have tried. If you are still stuck, the next hint goes up one tier; a new question starts again at Tier 1; asking for the finished answer keeps the current tier. The next hint builds on your idea and avoids what you already tried.
 
 **Progress card.** Above each hint, a card shows the idea, attempts and sticking point the tutor understood, and why the tier changed. If it misread you, choose **This is not right** and correct your idea; the next hint uses the correction. You can turn the card off in Settings.
 
@@ -40,33 +56,27 @@ Click **Ask this page** or highlight any passage to ask BIIBO in **Hint**, **Con
 
 **Checks before a hint is shown.** Rules reject long code, complete functions and cut-off replies. A second model call then judges whether the reply already solves your task, even in a few lines of code or in plain prose. A blocked reply is rewritten as a hint. The judge can be wrong: in our tests with a local 9B model it sometimes let through a complete explanation in prose. These steps add about two model calls per question.
 
-Settings includes an optional advanced section for context, output limit, retrieval Top-k, and temperature. These controls apply to tutor answers; syllabus planning, notes, and quizzes use their own generation settings. Auto mode chooses a candidate count based on the context budget and question length. Ollama limits are read from local metadata; when a Gemini key is configured, its separate input and output limits are requested from Google. For other models or unavailable metadata, the app may use estimates based on the provider or model name; these are not verified limits. The input budget reserves space and converts tokens to UTF-8 bytes at an estimated 2.5 bytes per token; this is not a model tokenizer, so provider limits cannot be guaranteed. For local models, auto mode uses up to 8192 tokens of context when the model limit is detected, and 4096 otherwise. Long syllabi are sent to the model in several complete batches. Replacing smart-schedule tasks only removes untouched ones for the courses being applied; edited and completed tasks are kept. Older conversation turns that do not fit are omitted with a warning. CLI tools control their own output length and temperature. Citations still require checking against their sources.
+See [Tutor settings and limits](#tutor-settings-and-limits) for context size, retrieval and page-number checks.
 
-PDF page numbers are displayed only when that page exists among the source document's parsed blocks; otherwise the citation is shown as a passage with a warning. Notes can link to explicitly mentioned, existing single PDF pages; page ranges are not expanded. Page existence does not establish semantic support or complete multi-page provenance. Some providers or models may ignore parameters such as temperature.
+### 5. Markdown + KaTeX Notes with AI Drafts
 
-When Ollama explicitly reports an embedding-only model, Settings warns that it cannot generate text and tutor requests ask for a generation model. Missing capability metadata is treated as unknown.
+Write notes beside the PDF in **Edit**, **Split** or **Preview** mode, with Markdown and LaTeX (`$...$` / `$$...$$`). **Draft with BIIBO** writes a structured summary, formula sheet or exam cheat sheet from the current page or the whole document (long PDFs are sampled evenly by page). You review the draft before inserting it. Saved notes are indexed, so the tutor can use them in later answers.
 
-| Thinking Progress Display | Grounded Citations & Excerpts |
+![Lecture slide beside a note with rendered formulas](docs/demo/note-draft.en.png)
+
+### 6. Self-Tests & Weakness Tracking
+
+Generate 3 or 5 questions from the current page or the full PDF. Each question has a hint, an explanation and a link to its source page; opening the page keeps your progress. Missed concepts are saved as weaknesses that you can review with the tutor, add to your notes, or schedule for practice.
+
+| Explanation with a link to the source page | Result and concepts to review |
 | :---: | :---: |
-| ![Thinking Progress Display](docs/demo/ask-ai-thinking.png) | ![Grounded Answer with Clickable Page Citations](docs/demo/ask-ai-citations.png) |
+| ![A quiz question with the correct answer explained](docs/demo/quiz.en.png) | ![Quiz result listing a concept to review](docs/demo/quiz-result.en.png) |
 
-### 4. Markdown + KaTeX Personal Notes & AI Draft Assistant
+### 7. Your Choice of AI Engine, Your Data on Your Computer
 
-Write notes alongside your PDF in **Edit**, **Split**, or **Preview** mode with full Markdown and LaTeX (`$...$` / `$$...$$`) support. Use **Draft with BIIBO** to generate structured summaries, formula sheets, or comparison tables from either the current page or the full document (evenly page-sampled for long PDFs), preview the result, and insert or append it into your notes. Saved notes are indexed for future tutor retrieval.
+Pick the engine in **Settings**. The interface language and the tutor's response language (Traditional Chinese / English) are set separately.
 
-![Side-by-Side PDF Reader and AI Note Draft](docs/demo/note-draft.png)
-
-### 5. Focused Self-Test Q&A & Weak-Spot Review
-
-Generate 3- or 5-question quizzes from the current page or the entire PDF. Each question comes with step-by-step hints, instant explanations, and clickable page jumps (automatically pausing and preserving your quiz progress while you review the slide). After finishing, clip missed questions to your notes or launch a targeted weak-spot session with BIIBO.
-
-| Interactive Quiz with Source Jump | Quiz Summary & Weak-Spot Handoff |
-| :---: | :---: |
-| ![Interactive Self-Test Quiz](docs/demo/socratic-quiz.png) | ![Quiz Results and Concepts to Review](docs/demo/quiz-result.png) |
-
-### 6. Multi-Engine AI Support & Local-First Privacy
-
-Choose your preferred AI engine directly in **Settings**, with independent UI language and tutor response language (Traditional Chinese / English):
+<p align="center"><img src="docs/demo/settings.en.png" alt="Tutor settings with local, CLI and cloud engines" width="460"></p>
 
 | Category | Supported Engines |
 | :--- | :--- |
@@ -74,7 +84,7 @@ Choose your preferred AI engine directly in **Settings**, with independent UI la
 | **Local CLI** | **Antigravity CLI**, **Claude Code**, **Codex CLI** (uses your local CLI login; supports reasoning effort & Fast mode) |
 | **Cloud API** | **Gemini**, **OpenAI**, **Claude**, **OpenCode**, **DeepSeek**, **OpenRouter** |
 
-All documents, folders, notes, conversations, and course plans are persisted locally in `./data/biibo-store.json` and `./data/blobs/`.
+Documents, folders, notes, conversations and course plans are stored locally in `./data/biibo-store.json` and `./data/blobs/`. With a local model, questions and materials stay on your computer. A CLI or cloud engine receives the question and the relevant excerpts.
 
 ---
 
@@ -185,6 +195,14 @@ To publish a new release, set the version in `desktop/package.json`, commit, and
 
 Quiz history and its derived weakness profile are stored separately in `BIIBO_DATA_DIR` (default `./data`). Quiz generation, note drafts, missed question review, and calendar study planning all use the provider and model selected in Tutor Settings, including CLI engines. The selected provider receives relevant material excerpts, brief concept tags from active weaknesses for quiz generation and note drafts, weekly mistake counts/tags for study planning, and a short summary of the selected attempt for missed question review. Submissions are graded locally without calling a model. Completed results survive a restart. An unsubmitted quiz expires on restart. Two consecutive quizzes with all answers correct for a previously missed concept mark it mastered; you can also mark one mastered manually. A later mistake reactivates it. The **Weaknesses & quiz history** tab lists active weaknesses and past results for the current material. It can start a three-question review focused on one concept, delete a result, or clear that material's history after confirmation. Clearing history also removes the weaknesses derived from it. Calendar review suggestions can prefill an event for you to check and save. Weakness summaries use conservative UTF-8 byte limits rather than exact model token counts. If the frontend reports that quiz history is unavailable, restart the BIIBO backend and generate a new quiz.
 
+### Tutor Settings and Limits
+
+Settings includes an optional advanced section for context, output limit, retrieval Top-k, and temperature. These controls apply to tutor answers; syllabus planning, notes, and quizzes use their own generation settings. Auto mode chooses a candidate count based on the context budget and question length. Ollama limits are read from local metadata; when a Gemini key is configured, its separate input and output limits are requested from Google. For other models or unavailable metadata, the app may use estimates based on the provider or model name; these are not verified limits. The input budget reserves space and converts tokens to UTF-8 bytes at an estimated 2.5 bytes per token; this is not a model tokenizer, so provider limits cannot be guaranteed. For local models, auto mode uses up to 8192 tokens of context when the model limit is detected, and 4096 otherwise. Long syllabi are sent to the model in several complete batches. Replacing smart-schedule tasks only removes untouched ones for the courses being applied; edited and completed tasks are kept. Older conversation turns that do not fit are omitted with a warning. CLI tools control their own output length and temperature. Citations still require checking against their sources.
+
+PDF page numbers are displayed only when that page exists among the source document's parsed blocks; otherwise the citation is shown as a passage with a warning. Notes can link to explicitly mentioned, existing single PDF pages; page ranges are not expanded. Page existence does not establish semantic support or complete multi-page provenance. Some providers or models may ignore parameters such as temperature.
+
+When Ollama explicitly reports an embedding-only model, Settings warns that it cannot generate text and tutor requests ask for a generation model. Missing capability metadata is treated as unknown.
+
 ### Common Workflows
 
 | Task | How to do it |
@@ -197,9 +215,9 @@ Quiz history and its derived weakness profile are stored separately in `BIIBO_DA
 | **Create a Project with Milestones** | Open **Import → New Project**. Start from a built-in template (competition, or development / capstone) and adjust its folders as needed. Paste a timetable under **Paste a timeline** to fill in milestones, review the file list, then create the project. If an upload fails, **Continue import** resumes with the remaining files. |
 | **Plan Study Time** | On **Courses**, open **BIIBO Smart Schedule**, choose the window, daily limit and weekdays to leave free, then review the preview before applying it. It never plans work after its deadline and lists anything that did not fit. |
 | **Link Markdown Notes to PDF Pages** | In a UTF-8 Markdown file, add `<!-- page: N -->` (1-based physical page number) on its own line below a heading, then pick the matching source PDF during import. |
-| **Mark Official Course Policies** | Check **official announcement** when importing syllabus rules or grading policies so BIIBO treats them as authoritative references. |
+| **Mark Official Course Policies** | Check **This source contains official course requirements** when importing syllabus rules or grading policies so BIIBO treats them as authoritative references. |
 | **Switch AI Engines** | Open **Settings** to switch between **Local Models** (Ollama / LM Studio), **Local CLI** (Antigravity / Claude Code / Codex), and **Cloud API**. Cloud keys entered in the UI are saved locally to the Git-ignored `data/provider-keys.json`. |
-| **Review & Export Conversations** | Open **Conversations** in the top bar to preview past threads and batch-export selected chats as **AITA JSON** or **Markdown**. Each new turn records its time, which appears in the preview and exports; older turns have no time. |
+| **Review & Export Conversations** | Open **Conversations** in the top bar to preview past threads and batch-export selected chats as **JSON** or **Markdown**. Each new turn records its time, which appears in the preview and exports; older turns have no time. |
 | **Keep an Uneditable Turn Log** | Every tutor reply is also appended to `turn-log.jsonl` in `BIIBO_DATA_DIR` (default `./data`) with its time, stage, mode, hint tier, retrieved passages, progress assessment, timings and output-check result. Deleting or importing conversations does not change this file. Each line holds the hash of the previous line, so `GET /api/turn-log/verify` reports the first line that was edited, removed or reordered. Download it with `GET /api/turn-log`. |
 | **Delete a Course or Project** | Choose **Delete course** from the course menu. **Remove the course plan only** keeps every material, note, folder and conversation. **Also delete its content** shows what it will remove, then deletes the course folders and the materials and notes filed in them, the course overview note, conversation turns labelled with the course (a conversation that also has other turns keeps them), quiz history for those materials, and smart-schedule and review events. Calendar events you added yourself are kept and unlinked, and notes filed outside the course are kept. The store, the removed files and quiz history are first copied to `data/backups/course-delete-<time>-<id>/`; restore from there by stopping the server and copying the files back into `data/`. The turn log is never changed. |
 
